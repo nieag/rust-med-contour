@@ -1,0 +1,113 @@
+{
+  "version": 1,
+  "features": {
+    "mpr_navigation": {
+      "summary": "Synchronized Axial, Coronal, and Sagittal MPR slicing, Window/Level presets, and LPS/IJK crosshair picking.",
+      "crates": ["med-core", "med-render", "med-app"],
+      "commands": ["set_crosshair", "set_window_level", "set_display_flags"],
+      "mcp_tools": ["get_session_state", "dispatch_command", "render_viewport"],
+      "ui_files": [
+        "apps/web/src/features/TopBar.tsx",
+        "apps/web/src/features/QuadViewport.tsx",
+        "apps/web/src/framework/useViewportSurface.ts"
+      ],
+      "qa_checks": ["pelvis_quad_non_blank"]
+    },
+    "multi_backend_roi_engine": {
+      "summary": "Authoritative Voxel, Contour, and Mesh ROI structures with lazy conversion graph and generation-tracked caches.",
+      "crates": ["med-roi", "med-app"],
+      "commands": ["create_roi", "delete_roi", "set_roi_visibility", "convert_roi_backend", "undo", "redo"],
+      "mcp_tools": ["create_roi", "convert_roi_backend", "undo", "redo"],
+      "ui_files": ["apps/web/src/features/RoiPanel.tsx", "apps/web/src/features/ToolPalette.tsx"],
+      "qa_checks": ["calibration_analytic_volume", "voxel_contour_voxel_dice", "mesh_contour_voxel_dice"]
+    },
+    "voxel_editing": {
+      "summary": "Volumetric model prediction ingestion (threshold/mask), isotropic mm margin expansion/erosion, and boolean set ops displayed as contours + 3D mesh.",
+      "crates": ["med-roi", "med-app"],
+      "commands": ["threshold_roi", "margin_roi", "boolean_roi"],
+      "mcp_tools": ["threshold_roi", "margin_roi", "boolean_roi"],
+      "ui_files": ["apps/web/src/features/ToolPalette.tsx", "apps/web/src/features/QuadViewport.tsx"],
+      "qa_checks": ["multi_backend_workflow_and_undo"]
+    },
+    "contour_editing": {
+      "summary": "Contour-native 2D brush & eraser (i_overlay boolean union/difference), closed-planar LPS polygon drawing, smooth nudging, and 2D SDF slice interpolation.",
+      "crates": ["med-roi", "med-app"],
+      "commands": ["contour_brush_2d", "add_contour_polygon", "nudge_contour", "interpolate_contours"],
+      "mcp_tools": ["contour_brush", "add_contour_polygon", "interpolate_contours"],
+      "ui_files": ["apps/web/src/features/QuadViewport.tsx", "apps/web/src/features/ToolPalette.tsx"],
+      "qa_checks": ["multi_backend_workflow_and_undo"]
+    },
+    "mesh_editing": {
+      "summary": "3D Surface Nets extraction, shrink-free Taubin smoothing, 2D-plane-driven 3D Deform tool with real-time orthogonal mesh slicing, and orbit 3D viewport.",
+      "crates": ["med-roi", "med-render", "med-app"],
+      "commands": ["deform_mesh", "smooth_mesh", "sculpt_mesh", "set_camera_3d"],
+      "mcp_tools": ["deform_mesh", "smooth_mesh", "sculpt_mesh", "render_viewport"],
+      "ui_files": ["apps/web/src/features/QuadViewport.tsx", "apps/web/src/features/ToolPalette.tsx"],
+      "qa_checks": ["multi_backend_workflow_and_undo", "mesh_contour_voxel_dice"]
+    },
+    "medical_io": {
+      "summary": "Synthetic CT phantoms, NIfTI-1 (.nii/.nii.gz) with RAS<->LPS sform, and DICOM CT/RTSTRUCT Part 10 round-trip.",
+      "crates": ["med-io", "med-app"],
+      "commands": ["load_phantom"],
+      "mcp_tools": ["load_phantom", "export_rtstruct", "export_nifti"],
+      "ui_files": ["apps/web/src/features/TopBar.tsx", "apps/web/src/framework/useWorkbench.ts"],
+      "qa_checks": ["nifti_rtstruct_roundtrip"]
+    },
+    "headless_cli_mcp": {
+      "summary": "Headless CLI (qa, render, inspect, batch, mcp) and stdio JSON-RPC 2.0 MCP server returning PNGs.",
+      "crates": ["med-mcp", "med-cli", "med-app"],
+      "commands": [],
+      "mcp_tools": ["render_viewport", "run_visual_qa", "get_session_state"],
+      "ui_files": ["apps/web/src/features/StatusBar.tsx"],
+      "qa_checks": ["pelvis_quad_non_blank"]
+    },
+    "visual_qa_harness": {
+      "summary": "Automated headless Metal/wgpu visual QA artifact suite generating labeled PNGs, JSON metrics, and HTML statechart.",
+      "crates": ["med-app", "med-render", "med-cli"],
+      "commands": [],
+      "mcp_tools": ["run_visual_qa"],
+      "ui_files": ["apps/web/src/engine/tauriTransport.ts"],
+      "qa_checks": [
+        "pelvis_quad_non_blank",
+        "calibration_analytic_volume",
+        "voxel_contour_voxel_dice",
+        "mesh_contour_voxel_dice",
+        "multi_backend_workflow_and_undo",
+        "nifti_rtstruct_roundtrip"
+      ]
+    },
+    "vault_cas_storage": {
+      "summary": "Pure-Rust BLAKE3 content-addressed binary store with chunked ImageVolume slabs, hot/WORM tier isolation, hot GC, and integrity scrubbing.",
+      "crates": ["med-cas", "med-vault-types", "med-vault"],
+      "commands": [],
+      "mcp_tools": ["vault_status"],
+      "ui_files": [],
+      "qa_checks": [
+        "structural_sharing_blob_dedup",
+        "hot_gc_preserves_worm_locks",
+        "bit_rot_detection_on_scrub"
+      ]
+    },
+    "vault_versioning_lockdown": {
+      "summary": "SQLite WAL Merkle-DAG commits, database-enforced immutability triggers, hash-chained audit log, Ed25519 WORM lockdowns, and rasterized NIfTI release exports.",
+      "crates": ["med-vault-types", "med-vault", "med-mcp", "med-cli"],
+      "commands": [],
+      "mcp_tools": ["vault_commit_session", "vault_lock_commit", "vault_fetch_lock", "vault_status"],
+      "ui_files": [],
+      "qa_checks": [
+        "multi_backend_commit_and_checkout",
+        "lockdown_worm_and_raster_pinning",
+        "db_immutability_and_audit_chain",
+        "release_fetch_rasterized_nifti_roundtrip"
+      ]
+    },
+    "vault_server_sync": {
+      "summary": "Single-binary zero-cloud HTTP server with Argon2 RBAC tokens, incremental CAS blob sync, offline branch auto-merge, and one-command deployment.",
+      "crates": ["med-vault-server", "med-vault", "med-cli"],
+      "commands": [],
+      "mcp_tools": [],
+      "ui_files": [],
+      "qa_checks": ["offline_sync_and_disjoint_merge"]
+    }
+  }
+}
