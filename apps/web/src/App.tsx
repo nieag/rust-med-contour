@@ -47,6 +47,7 @@ export function App() {
         />
 
         <div
+          ref={collab.stageRef}
           className="viewport-stage"
           onPointerMove={handleStageMove}
           onPointerLeave={collab.clearCursor}
@@ -67,6 +68,11 @@ export function App() {
             selfColor={collab.selfColor}
             peers={collab.peers}
             remotePeers={collab.remotePeers}
+            session={wb.session}
+            stageSize={collab.stageSize}
+            followingClientId={collab.followingClientId}
+            onJumpToPeer={collab.jumpToPeer}
+            onToggleFollow={collab.toggleFollow}
           />
         </div>
 

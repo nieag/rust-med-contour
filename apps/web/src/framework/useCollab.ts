@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CollabSocketClient } from "../engine";
-import type { CollabPeer, EditCommand, ServerWsMessage } from "../shared";
+import {
+  ijkToLpsAxisAligned,
+  lpsToIjkAxisAligned,
+  type CollabCursor,
+  type CollabPeer,
+  type EditCommand,
+  type ServerWsMessage,
+  type SpatialPresence,
+  type StageSize,
+} from "../shared";
 import type { VaultController } from "./useVault";
 import type { WorkbenchController } from "./useWorkbench";
 
@@ -16,6 +25,26 @@ function isSharedEditCommand(cmd: EditCommand): boolean {
   return !LOCAL_ONLY_COMMANDS.has(cmd.type);
 }
 
+function buildCrosshairSpatial(workbench: WorkbenchController): SpatialPresence | null {
+  const session = workbench.session;
+  if (!session) return null;
+  const ijk = session.view_state.crosshair_ijk;
+  return {
+    crosshair_ijk: ijk,
+    lps: ijkToLpsAxisAligned(ijk, session.volume),
+    plane: null,
+    slice_index: null,
+  };
+}
+
+function ijkEquals(
+  a: [number, number, number] | undefined,
+  b: [number, number, number] | undefined
+): boolean {
+  if (!a || !b) return false;
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+}
+
 export interface CollabController {
   liveEnabled: boolean;
   setLiveEnabled: (enabled: boolean) => void;
@@ -26,10 +55,15 @@ export interface CollabController {
   seq: number;
   peers: CollabPeer[];
   remotePeers: CollabPeer[];
+  followingClientId: string | null;
+  stageRef: React.RefObject<HTMLDivElement | null>;
+  stageSize: StageSize;
   error: string | null;
   dispatch: (cmd: EditCommand) => Promise<void>;
   updateCursor: (normX: number, normY: number) => void;
   clearCursor: () => void;
+  jumpToPeer: (clientId: string) => void;
+  toggleFollow: (clientId: string) => void;
 }
 
 export function useCollab(
@@ -42,19 +76,64 @@ export function useCollab(
   const [selfColor, setSelfColor] = useState("#2dd4bf");
   const [seq, setSeq] = useState(0);
   const [peers, setPeers] = useState<CollabPeer[]>([]);
+  const [followingClientId, setFollowingClientId] = useState<string | null>(null);
+  const [stageSize, setStageSize] = useState<StageSize>({ width: 960, height: 640 });
   const [error, setError] = useState<string | null>(null);
 
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const socketRef = useRef<CollabSocketClient | null>(null);
   const selfIdRef = useRef<string | null>(null);
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   const lastCursorSentRef = useRef(0);
+  const lastCursorRef = useRef<CollabCursor | null>(null);
+  const followingRef = useRef<string | null>(null);
+  const lastFollowedIjkRef = useRef<[number, number, number] | null>(null);
   const workbenchRef = useRef(workbench);
   const vaultRef = useRef(vault);
   workbenchRef.current = workbench;
   vaultRef.current = vault;
+  followingRef.current = followingClientId;
 
   const activeCaseId = vault.loadedCaseId ?? vault.selectedCaseId;
   const activeCommitId = vault.activeCommitId;
+  const crosshairKey = workbench.session?.view_state.crosshair_ijk.join(",") ?? "";
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const syncSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setStageSize({ width: rect.width, height: rect.height });
+      }
+    };
+    syncSize();
+    const observer = new ResizeObserver(syncSize);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const syncFollowFromPeers = useCallback((nextPeers: CollabPeer[]) => {
+    const targetId = followingRef.current;
+    if (!targetId) return;
+    const target = nextPeers.find((p) => p.client_id === targetId);
+    if (!target) {
+      setFollowingClientId(null);
+      lastFollowedIjkRef.current = null;
+      return;
+    }
+    if (!target.spatial) return;
+    const volume = workbenchRef.current.session?.volume;
+    const targetIjk = volume
+      ? lpsToIjkAxisAligned(target.spatial.lps, volume)
+      : target.spatial.crosshair_ijk;
+    if (ijkEquals(lastFollowedIjkRef.current ?? undefined, targetIjk)) return;
+    lastFollowedIjkRef.current = targetIjk;
+    const currentIjk = workbenchRef.current.session?.view_state.crosshair_ijk;
+    if (!ijkEquals(currentIjk, targetIjk)) {
+      void workbenchRef.current.dispatch({ type: "set_crosshair", ijk: targetIjk });
+    }
+  }, []);
 
   const enqueueRemoteCommand = useCallback((rawCmd: unknown) => {
     const cmd = rawCmd as EditCommand;
@@ -73,6 +152,7 @@ export function useCollab(
       setLiveConnected(false);
       setPeers([]);
       setSelfClientId(null);
+      setFollowingClientId(null);
       selfIdRef.current = null;
       return;
     }
@@ -106,6 +186,7 @@ export function useCollab(
             case "room_state":
               setSeq(msg.seq);
               setPeers(msg.peers);
+              syncFollowFromPeers(msg.peers);
               for (const pending of msg.pending_commands) {
                 if (pending.client_id !== selfIdRef.current) {
                   enqueueRemoteCommand(pending.command);
@@ -120,6 +201,7 @@ export function useCollab(
               break;
             case "presence_snapshot":
               setPeers(msg.peers);
+              syncFollowFromPeers(msg.peers);
               break;
             case "branch_updated":
               setSeq(0);
@@ -179,6 +261,7 @@ export function useCollab(
     activeCommitId,
     enqueueRemoteCommand,
     liveEnabled,
+    syncFollowFromPeers,
     vault.connected,
     vault.serverUrl,
     vault.token,
@@ -188,10 +271,11 @@ export function useCollab(
     if (!liveConnected || !socketRef.current) return;
     socketRef.current.send({
       type: "presence",
-      active_roi_id: workbench.selectedRoiId,
-      cursor: null,
+      active_roi_id: workbenchRef.current.selectedRoiId,
+      cursor: lastCursorRef.current,
+      spatial: buildCrosshairSpatial(workbenchRef.current),
     });
-  }, [liveConnected, workbench.selectedRoiId]);
+  }, [liveConnected, workbench.selectedRoiId, crosshairKey]);
 
   const dispatch = useCallback(
     async (cmd: EditCommand) => {
@@ -205,30 +289,102 @@ export function useCollab(
 
   const updateCursor = useCallback(
     (normX: number, normY: number) => {
+      const clamped: CollabCursor = {
+        norm_x: Math.min(1, Math.max(0, normX)),
+        norm_y: Math.min(1, Math.max(0, normY)),
+      };
+      lastCursorRef.current = clamped;
       if (!liveConnected || !socketRef.current) return;
       const now = performance.now();
       if (now - lastCursorSentRef.current < 60) return;
       lastCursorSentRef.current = now;
-      socketRef.current.send({
-        type: "presence",
-        active_roi_id: workbench.selectedRoiId,
-        cursor: {
-          norm_x: Math.min(1, Math.max(0, normX)),
-          norm_y: Math.min(1, Math.max(0, normY)),
-        },
-      });
+
+      const in3dQuadrant = clamped.norm_x >= 0.5 && clamped.norm_y >= 0.5;
+      if (in3dQuadrant) {
+        socketRef.current.send({
+          type: "presence",
+          active_roi_id: workbenchRef.current.selectedRoiId,
+          cursor: clamped,
+          spatial: buildCrosshairSpatial(workbenchRef.current),
+        });
+        return;
+      }
+
+      const activeSocket = socketRef.current;
+      const roiId = workbenchRef.current.selectedRoiId;
+      void workbenchRef.current.transport
+        .screenToLps(clamped.norm_x, clamped.norm_y)
+        .then((pick) => {
+          if (socketRef.current !== activeSocket) return;
+          const spatial: SpatialPresence | null =
+            pick.hit && pick.ijk && pick.lps
+              ? {
+                  crosshair_ijk: pick.ijk,
+                  lps: pick.lps,
+                  plane: pick.plane,
+                  slice_index: pick.slice_index,
+                }
+              : buildCrosshairSpatial(workbenchRef.current);
+          activeSocket.send({
+            type: "presence",
+            active_roi_id: roiId,
+            cursor: clamped,
+            spatial,
+          });
+        })
+        .catch(() => {
+          if (socketRef.current !== activeSocket) return;
+          activeSocket.send({
+            type: "presence",
+            active_roi_id: roiId,
+            cursor: clamped,
+            spatial: buildCrosshairSpatial(workbenchRef.current),
+          });
+        });
     },
-    [liveConnected, workbench.selectedRoiId]
+    [liveConnected]
   );
 
   const clearCursor = useCallback(() => {
+    lastCursorRef.current = null;
     if (!liveConnected || !socketRef.current) return;
     socketRef.current.send({
       type: "presence",
-      active_roi_id: workbench.selectedRoiId,
+      active_roi_id: workbenchRef.current.selectedRoiId,
       cursor: null,
+      spatial: buildCrosshairSpatial(workbenchRef.current),
     });
-  }, [liveConnected, workbench.selectedRoiId]);
+  }, [liveConnected]);
+
+  const jumpToPeer = useCallback(
+    (clientId: string) => {
+      const target = peers.find((p) => p.client_id === clientId);
+      if (!target?.spatial) return;
+      const volume = workbenchRef.current.session?.volume;
+      const targetIjk = volume
+        ? lpsToIjkAxisAligned(target.spatial.lps, volume)
+        : target.spatial.crosshair_ijk;
+      lastFollowedIjkRef.current = targetIjk;
+      void workbenchRef.current.dispatch({ type: "set_crosshair", ijk: targetIjk });
+      workbenchRef.current.setStatusMsg(
+        `Jumped to ${target.actor} at IJK [${targetIjk.join(", ")}]`
+      );
+    },
+    [peers]
+  );
+
+  const toggleFollow = useCallback(
+    (clientId: string) => {
+      if (followingRef.current === clientId) {
+        setFollowingClientId(null);
+        lastFollowedIjkRef.current = null;
+        return;
+      }
+      setFollowingClientId(clientId);
+      jumpToPeer(clientId);
+    },
+    [jumpToPeer]
+  );
 
   const remotePeers = peers.filter((p) => p.client_id !== selfClientId);
 
@@ -242,9 +398,14 @@ export function useCollab(
     seq,
     peers,
     remotePeers,
+    followingClientId,
+    stageRef,
+    stageSize,
     error,
     dispatch,
     updateCursor,
     clearCursor,
+    jumpToPeer,
+    toggleFollow,
   };
 }

@@ -17,12 +17,14 @@ export type {
   WindowLevel,
 } from "./types";
 
+export * from "./spatialProjection";
 export type {
   ClientWsMessage,
   CollabCursor,
   CollabPeer,
   PendingCollabCommand,
   ServerWsMessage,
+  SpatialPresence,
   VaultBranch,
   VaultCase,
   VaultCommit,

@@ -100,6 +100,8 @@ export interface VaultUploadCommitRequest {
   edit_commands: unknown[];
 }
 
+import type { SlicePlane } from "./types";
+
 export interface VaultConnectionConfig {
   serverUrl: string;
   token: string;
@@ -110,12 +112,20 @@ export interface CollabCursor {
   norm_y: number;
 }
 
+export interface SpatialPresence {
+  crosshair_ijk: [number, number, number];
+  lps: [number, number, number];
+  plane: SlicePlane | null;
+  slice_index: number | null;
+}
+
 export interface CollabPeer {
   client_id: string;
   actor: string;
   color: string;
   active_roi_id: number | null;
   cursor: CollabCursor | null;
+  spatial?: SpatialPresence | null;
 }
 
 export interface PendingCollabCommand {
@@ -131,7 +141,12 @@ export type ClientWsMessage =
   | { type: "join_room"; case_id: string; base_commit_id: string | null }
   | { type: "leave_room" }
   | { type: "apply_command"; command: unknown }
-  | { type: "presence"; active_roi_id: number | null; cursor: CollabCursor | null }
+  | {
+      type: "presence";
+      active_roi_id: number | null;
+      cursor: CollabCursor | null;
+      spatial?: SpatialPresence | null;
+    }
   | { type: "ping" };
 
 export type ServerWsMessage =

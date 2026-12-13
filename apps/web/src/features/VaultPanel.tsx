@@ -103,14 +103,50 @@ export function VaultPanel({ vault, collab }: VaultPanelProps) {
             {collab.peers.length}
           </div>
           {collab.peers.length > 0 && (
-            <div className="vault-stats">
-              {collab.peers.map((peer) => (
-                <span key={peer.client_id} className="cache-pill">
-                  <span className="collab-dot" style={{ background: peer.color, marginRight: 4 }} />
-                  {peer.actor}
-                  {peer.client_id === collab.selfClientId ? " (you)" : ""}
-                </span>
-              ))}
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              {collab.peers.map((peer) => {
+                const isSelf = peer.client_id === collab.selfClientId;
+                const isFollowing = collab.followingClientId === peer.client_id;
+                const planeLabel = peer.spatial?.plane ? ` ${peer.spatial.plane.toUpperCase()}` : "";
+                const ijkLabel = peer.spatial
+                  ? `IJK [${peer.spatial.crosshair_ijk.join(", ")}]${planeLabel}`
+                  : "locating…";
+                return (
+                  <div key={peer.client_id} className="vault-commit">
+                    <div className="vault-commit-row">
+                      <span>
+                        <span
+                          className="collab-dot"
+                          style={{ background: peer.color, marginRight: 5 }}
+                        />
+                        {peer.actor}
+                        {isSelf ? " (you)" : ""}
+                      </span>
+                      {!isSelf && peer.spatial && (
+                        <div style={{ display: "flex", gap: 4 }}>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "1px 6px", fontSize: 10 }}
+                            onClick={() => collab.jumpToPeer(peer.client_id)}
+                          >
+                            Jump
+                          </button>
+                          <button
+                            type="button"
+                            className={`btn ${isFollowing ? "btn-active" : ""}`}
+                            style={{ padding: "1px 6px", fontSize: 10 }}
+                            onClick={() => collab.toggleFollow(peer.client_id)}
+                          >
+                            {isFollowing ? "Following" : "Follow"}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    <div className="vault-commit-msg">{ijkLabel}</div>
+                  </div>
+                );
+              })}
             </div>
           )}
           {collab.error && <div className="vault-error">{collab.error}</div>}
