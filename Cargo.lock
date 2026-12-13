@@ -1709,6 +1709,8 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
+ "hyper",
+ "hyper-util",
  "med-cas",
  "med-core",
  "med-io",

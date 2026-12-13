@@ -43,6 +43,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         "med-vault-server listening on http://{bound} (data_dir={})",
         args.data_dir.display()
     );
-    serve_on_listener(listener, ServerState { vault }).await?;
+    serve_on_listener(listener, ServerState::new(vault)).await?;
     Ok(())
 }

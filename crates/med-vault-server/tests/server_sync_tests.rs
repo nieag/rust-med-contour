@@ -25,7 +25,7 @@ fn spawn_test_server(
     let (base_url, handle) = rt.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let app = build_router(ServerState { vault });
+        let app = build_router(ServerState::new(vault));
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
