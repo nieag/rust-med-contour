@@ -26,4 +26,6 @@ pub use sync::{
     SyncNegotiateResponse, SyncPushRequest, SyncPushResponse, SyncPushStatus, UploadCommitRequest,
     VaultStatus,
 };
-pub use ws::{ClientWsMessage, CollabCursor, PeerPresence, PendingCommand, ServerWsMessage};
+pub use ws::{
+    ClientWsMessage, CollabCursor, PeerPresence, PendingCommand, ServerWsMessage, SpatialPresence,
+};

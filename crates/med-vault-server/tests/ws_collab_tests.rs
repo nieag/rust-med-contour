@@ -4,12 +4,13 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use med_core::SlicePlane;
 use med_io::{PhantomKind, generate_phantom, write_nifti_gz_bytes, write_rtstruct_bytes};
 use med_vault::Vault;
 use med_vault_server::{ServerState, WsFrame, build_router, read_frame, write_frame};
 use med_vault_types::{
     ActorId, BranchName, CaseId, ClientWsMessage, CollabCursor, CreateLockRequest, LockId, Role,
-    ServerWsMessage, UploadCommitRequest,
+    ServerWsMessage, SpatialPresence, UploadCommitRequest,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -194,6 +195,12 @@ fn websocket_live_collab_presence_late_join_and_lock_notifications() -> TestResu
                     norm_x: 0.42,
                     norm_y: 0.73,
                 }),
+                spatial: Some(SpatialPresence {
+                    crosshair_ijk: [32, 34, 18],
+                    lps: [10.5, -12.0, 24.0],
+                    plane: Some(SlicePlane::Axial),
+                    slice_index: Some(18),
+                }),
             })
             .await?;
         let bob_pres = bob
@@ -201,11 +208,23 @@ fn websocket_live_collab_presence_late_join_and_lock_notifications() -> TestResu
                 matches!(
                     m,
                     ServerWsMessage::PresenceSnapshot { peers, .. }
-                    if peers.iter().any(|p| p.cursor.is_some())
+                    if peers.iter().any(|p| p.cursor.is_some() && p.spatial.is_some())
                 )
             })
             .await?;
-        assert!(matches!(bob_pres, ServerWsMessage::PresenceSnapshot { .. }));
+        match &bob_pres {
+            ServerWsMessage::PresenceSnapshot { peers, .. } => {
+                let alice_peer = peers
+                    .iter()
+                    .find(|p| p.actor.as_str() == "alice")
+                    .ok_or("missing alice peer")?;
+                let spatial = alice_peer.spatial.ok_or("missing spatial presence")?;
+                assert_eq!(spatial.crosshair_ijk, [32, 34, 18]);
+                assert_eq!(spatial.plane, Some(SlicePlane::Axial));
+                assert_eq!(spatial.slice_index, Some(18));
+            }
+            _ => return Err("expected PresenceSnapshot".into()),
+        }
 
         let mut charlie = TestWsClient::connect(addr, &charlie_tok).await?;
         charlie

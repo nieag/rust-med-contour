@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use med_vault_types::{
     ActorId, BranchName, CaseId, CollabCursor, CommitId, LockId, PeerPresence, PendingCommand,
-    ReleaseId, ServerWsMessage,
+    ReleaseId, ServerWsMessage, SpatialPresence,
 };
 use tokio::sync::broadcast;
 
@@ -160,13 +160,14 @@ impl RoomHub {
         });
     }
 
-    /// Updates a peer's active ROI or normalized pointer position and broadcasts presence.
+    /// Updates a peer's active ROI, normalized pointer position, or 3D spatial state and broadcasts presence.
     pub fn update_presence(
         &self,
         case_id: &CaseId,
         client_id: &str,
         active_roi_id: Option<u32>,
         cursor: Option<CollabCursor>,
+        spatial: Option<SpatialPresence>,
     ) {
         let mut guard = match self.rooms.lock() {
             Ok(g) => g,
@@ -178,6 +179,9 @@ impl RoomHub {
         if let Some(peer) = room.peers.get_mut(client_id) {
             peer.active_roi_id = active_roi_id;
             peer.cursor = cursor;
+            if spatial.is_some() {
+                peer.spatial = spatial;
+            }
             let peers = room.peer_list();
             let _ = room.tx.send(ServerWsMessage::PresenceSnapshot {
                 case_id: case_id.clone(),

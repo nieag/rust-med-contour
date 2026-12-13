@@ -810,6 +810,7 @@ where
                                     color: color.clone(),
                                     active_roi_id: None,
                                     cursor: None,
+                                    spatial: None,
                                 };
                                 let (snapshot, rx) =
                                     state.rooms.join_room(&case_id, base_commit_id, peer);
@@ -844,13 +845,18 @@ where
                                     ).await;
                                 }
                             }
-                            ClientWsMessage::Presence { active_roi_id, cursor } => {
+                            ClientWsMessage::Presence {
+                                active_roi_id,
+                                cursor,
+                                spatial,
+                            } => {
                                 if let Some((ref cid, _)) = current_room {
                                     state.rooms.update_presence(
                                         cid,
                                         &client_id,
                                         active_roi_id,
                                         cursor,
+                                        spatial,
                                     );
                                 }
                             }

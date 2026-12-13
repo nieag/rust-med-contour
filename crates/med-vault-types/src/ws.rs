@@ -1,3 +1,4 @@
+use med_core::SlicePlane;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{ActorId, BranchName, CaseId, CommitId, LockId, ReleaseId};
@@ -10,6 +11,15 @@ pub struct CollabCursor {
     pub norm_y: f64,
 }
 
+/// Collaborator position in 3D anatomical/voxel space.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpatialPresence {
+    pub crosshair_ijk: [usize; 3],
+    pub lps: [f64; 3],
+    pub plane: Option<SlicePlane>,
+    pub slice_index: Option<usize>,
+}
+
 /// Ephemeral presence state for a collaborator connected to a case room.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerPresence {
@@ -18,6 +28,8 @@ pub struct PeerPresence {
     pub color: String,
     pub active_roi_id: Option<u32>,
     pub cursor: Option<CollabCursor>,
+    #[serde(default)]
+    pub spatial: Option<SpatialPresence>,
 }
 
 /// Uncommitted live `EditCommand` buffered in a case room for late-join catch-up.
@@ -48,6 +60,8 @@ pub enum ClientWsMessage {
     Presence {
         active_roi_id: Option<u32>,
         cursor: Option<CollabCursor>,
+        #[serde(default)]
+        spatial: Option<SpatialPresence>,
     },
     Ping,
 }
