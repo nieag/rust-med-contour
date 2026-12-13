@@ -2,8 +2,10 @@
 resolver = "2"
 members = [
     "crates/med-core",
+    "crates/med-cas",
     "crates/med-roi",
     "crates/med-io",
+    "crates/med-vault-types",
     "crates/med-render",
     "crates/med-app",
 ]
@@ -16,8 +18,10 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 med-core = { path = "crates/med-core" }
+med-cas = { path = "crates/med-cas" }
 med-roi = { path = "crates/med-roi" }
 med-io = { path = "crates/med-io" }
+med-vault-types = { path = "crates/med-vault-types" }
 med-render = { path = "crates/med-render" }
 med-app = { path = "crates/med-app" }
 
