@@ -3,6 +3,7 @@ import type { EngineTransport } from "./transport";
 import { WasmTransport } from "./wasmTransport";
 
 export type { EngineTransport } from "./transport";
+export { CollabSocketClient, httpUrlToWsUrl, type CollabSocketHandlers } from "./collabSocket";
 export { VaultHttpClient, bytesToBase64 } from "./vaultClient";
 
 export function isTauriRuntime(): boolean {

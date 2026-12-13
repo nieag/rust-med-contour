@@ -118,6 +118,19 @@
         "apps/web/src/features/VaultPanel.tsx"
       ],
       "qa_checks": ["offline_sync_and_disjoint_merge"]
+    },
+    "vault_live_collab": {
+      "summary": "Excalidraw-style WebSocket live collaboration rooms broadcasting EditCommands without commits, late-join catch-up, and colored cursor presence.",
+      "crates": ["med-vault-types", "med-vault-server"],
+      "commands": [],
+      "mcp_tools": [],
+      "ui_files": [
+        "apps/web/src/engine/collabSocket.ts",
+        "apps/web/src/framework/useCollab.ts",
+        "apps/web/src/features/CollabOverlay.tsx",
+        "apps/web/src/features/VaultPanel.tsx"
+      ],
+      "qa_checks": ["websocket_live_collab_presence_late_join_and_lock_notifications"]
     }
   }
 }

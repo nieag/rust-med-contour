@@ -1,11 +1,12 @@
 import { useState } from "react";
-import type { VaultController } from "../framework";
+import type { CollabController, VaultController } from "../framework";
 
 interface VaultPanelProps {
   vault: VaultController;
+  collab?: CollabController;
 }
 
-export function VaultPanel({ vault }: VaultPanelProps) {
+export function VaultPanel({ vault, collab }: VaultPanelProps) {
   const [urlInput, setUrlInput] = useState(vault.serverUrl);
   const [tokenInput, setTokenInput] = useState(vault.token);
   const [caseInput, setCaseInput] = useState(vault.selectedCaseId);
@@ -81,6 +82,40 @@ export function VaultPanel({ vault }: VaultPanelProps) {
 
         {vault.error && <div className="vault-error">{vault.error}</div>}
       </div>
+
+      {vault.connected && collab && (
+        <div className="vault-card">
+          <div className="roi-header">
+            <span style={{ fontWeight: 600, fontSize: 12 }}>
+              Live Room {collab.liveConnected ? "· Connected" : "· Off"}
+            </span>
+            <button
+              type="button"
+              className={`btn ${collab.liveEnabled ? "btn-active" : ""}`}
+              style={{ padding: "2px 8px", fontSize: 10 }}
+              onClick={() => collab.setLiveEnabled(!collab.liveEnabled)}
+            >
+              {collab.liveEnabled ? "Live On" : "Paused"}
+            </button>
+          </div>
+          <div style={{ color: "var(--muted)", fontSize: 11 }}>
+            Room: <code>{collab.roomCaseId ?? "-"}</code> · Uncommitted seq: {collab.seq} · Peers:{" "}
+            {collab.peers.length}
+          </div>
+          {collab.peers.length > 0 && (
+            <div className="vault-stats">
+              {collab.peers.map((peer) => (
+                <span key={peer.client_id} className="cache-pill">
+                  <span className="collab-dot" style={{ background: peer.color, marginRight: 4 }} />
+                  {peer.actor}
+                  {peer.client_id === collab.selfClientId ? " (you)" : ""}
+                </span>
+              ))}
+            </div>
+          )}
+          {collab.error && <div className="vault-error">{collab.error}</div>}
+        </div>
+      )}
 
       {vault.connected && (
         <>

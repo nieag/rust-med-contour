@@ -104,3 +104,75 @@ export interface VaultConnectionConfig {
   serverUrl: string;
   token: string;
 }
+
+export interface CollabCursor {
+  norm_x: number;
+  norm_y: number;
+}
+
+export interface CollabPeer {
+  client_id: string;
+  actor: string;
+  color: string;
+  active_roi_id: number | null;
+  cursor: CollabCursor | null;
+}
+
+export interface PendingCollabCommand {
+  seq: number;
+  client_id: string;
+  actor: string;
+  command: unknown;
+  timestamp_ms: number;
+}
+
+export type ClientWsMessage =
+  | { type: "auth"; token: string }
+  | { type: "join_room"; case_id: string; base_commit_id: string | null }
+  | { type: "leave_room" }
+  | { type: "apply_command"; command: unknown }
+  | { type: "presence"; active_roi_id: number | null; cursor: CollabCursor | null }
+  | { type: "ping" };
+
+export type ServerWsMessage =
+  | { type: "auth_ok"; client_id: string; actor: string; role: string; color: string }
+  | {
+      type: "room_state";
+      case_id: string;
+      base_commit_id: string | null;
+      seq: number;
+      peers: CollabPeer[];
+      pending_commands: PendingCollabCommand[];
+    }
+  | {
+      type: "command_applied";
+      case_id: string;
+      seq: number;
+      client_id: string;
+      actor: string;
+      command: unknown;
+      timestamp_ms: number;
+    }
+  | { type: "presence_snapshot"; case_id: string; peers: CollabPeer[] }
+  | {
+      type: "branch_updated";
+      case_id: string;
+      branch: string;
+      head_commit_id: string;
+      author: string;
+    }
+  | {
+      type: "version_locked";
+      case_id: string;
+      lock_id: string;
+      commit_id: string;
+      locked_by: string;
+    }
+  | {
+      type: "release_created";
+      release_id: string;
+      created_by: string;
+      lock_count: number;
+    }
+  | { type: "error"; message: string }
+  | { type: "pong" };

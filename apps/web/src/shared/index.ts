@@ -18,6 +18,11 @@ export type {
 } from "./types";
 
 export type {
+  ClientWsMessage,
+  CollabCursor,
+  CollabPeer,
+  PendingCollabCommand,
+  ServerWsMessage,
   VaultBranch,
   VaultCase,
   VaultCommit,

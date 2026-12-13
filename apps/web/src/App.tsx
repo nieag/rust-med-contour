@@ -1,24 +1,32 @@
 import { useState } from "react";
+import { CollabOverlay } from "./features/CollabOverlay";
 import { QuadViewport } from "./features/QuadViewport";
 import { RoiPanel } from "./features/RoiPanel";
 import { StatusBar } from "./features/StatusBar";
 import { ToolPalette } from "./features/ToolPalette";
 import { TopBar } from "./features/TopBar";
 import { VaultPanel } from "./features/VaultPanel";
-import { useVault, useWorkbench } from "./framework";
+import { useCollab, useVault, useWorkbench } from "./framework";
 
 export function App() {
   const wb = useWorkbench();
   const vault = useVault(wb);
+  const collab = useCollab(wb, vault);
   const [rightTab, setRightTab] = useState<"rois" | "vault">("rois");
   const selectedRoi = wb.session?.rois.find((r) => r.id === wb.selectedRoiId) ?? null;
   const otherRois = wb.session?.rois.filter((r) => r.id !== wb.selectedRoiId) ?? [];
+
+  const handleStageMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    collab.updateCursor((e.clientX - rect.left) / rect.width, (e.clientY - rect.top) / rect.height);
+  };
 
   return (
     <div className="app-shell">
       <TopBar
         session={wb.session}
-        onCommand={wb.dispatch}
+        onCommand={collab.dispatch}
         onLoadNifti={wb.loadNifti}
         onLoadRtstruct={wb.loadRtstruct}
         onExportRtstruct={wb.exportRtstruct}
@@ -35,19 +43,32 @@ export function App() {
           viewState={wb.session?.view_state ?? null}
           selectedRoi={selectedRoi}
           otherRois={otherRois}
-          onCommand={wb.dispatch}
+          onCommand={collab.dispatch}
         />
 
-        <QuadViewport
-          transport={wb.transport}
-          session={wb.session}
-          selectedRoiId={wb.selectedRoiId}
-          tool={wb.tool}
-          brushRadius={wb.brushRadius}
-          onSessionUpdate={wb.syncSelection}
-          onError={wb.setStatusMsg}
-          onCommand={wb.dispatch}
-        />
+        <div
+          className="viewport-stage"
+          onPointerMove={handleStageMove}
+          onPointerLeave={collab.clearCursor}
+        >
+          <QuadViewport
+            transport={wb.transport}
+            session={wb.session}
+            selectedRoiId={wb.selectedRoiId}
+            tool={wb.tool}
+            brushRadius={wb.brushRadius}
+            onSessionUpdate={wb.syncSelection}
+            onError={wb.setStatusMsg}
+            onCommand={collab.dispatch}
+          />
+          <CollabOverlay
+            liveConnected={collab.liveConnected}
+            roomCaseId={collab.roomCaseId}
+            selfColor={collab.selfColor}
+            peers={collab.peers}
+            remotePeers={collab.remotePeers}
+          />
+        </div>
 
         <div className="right-column">
           <div className="sidebar-tabs">
@@ -71,10 +92,10 @@ export function App() {
               rois={wb.session?.rois ?? []}
               selectedId={wb.selectedRoiId}
               onSelect={wb.setSelectedRoiId}
-              onCommand={wb.dispatch}
+              onCommand={collab.dispatch}
             />
           ) : (
-            <VaultPanel vault={vault} />
+            <VaultPanel vault={vault} collab={collab} />
           )}
         </div>
       </main>
