@@ -28,8 +28,8 @@ fn commit_lock_edit_after_lock_and_fetch_roundtrip() -> TestResult {
     let c1 = vault.commit_state(CommitInput {
         case_id: &case_id,
         branch: &branch,
-        expected_parent: None,
-        extra_parents: vec![],
+        expected_branch_head: None,
+        parents: vec![],
         volume: &volume,
         rois: &mut rois,
         edit_commands: &[serde_json::json!({"type": "load_phantom", "kind": "pelvis"})],
@@ -59,7 +59,7 @@ fn commit_lock_edit_after_lock_and_fetch_roundtrip() -> TestResult {
     let new_roi = rois_v2.create_empty(
         RoiMetadata::new("PostLockTarget", [0, 255, 0, 255], RtRoiType::Ptv),
         RepresentationKind::Voxel,
-        volume.geometry.dims,
+        &volume.geometry,
     )?;
     rois_v2
         .get_mut_or_err(new_roi)?
@@ -70,8 +70,8 @@ fn commit_lock_edit_after_lock_and_fetch_roundtrip() -> TestResult {
     let c2 = vault.commit_state(CommitInput {
         case_id: &case_id,
         branch: &branch,
-        expected_parent: Some(c1.commit_id.clone()),
-        extra_parents: vec![],
+        expected_branch_head: Some(c1.commit_id.clone()),
+        parents: vec![c1.commit_id.clone()],
         volume: &volume,
         rois: &mut rois_v2,
         edit_commands: &[],
@@ -114,13 +114,13 @@ fn overlapping_roi_edits_create_conflict_branch() -> TestResult {
     let r1 = base_rois.create_empty(
         RoiMetadata::new("GTV", [255, 0, 0, 255], RtRoiType::Gtv),
         RepresentationKind::Voxel,
-        geom.dims,
+        &geom,
     )?;
     let base = vault.commit_state(CommitInput {
         case_id: &case_id,
         branch: &branch,
-        expected_parent: None,
-        extra_parents: vec![],
+        expected_branch_head: None,
+        parents: vec![],
         volume: &volume,
         rois: &mut base_rois,
         edit_commands: &[],
@@ -137,8 +137,8 @@ fn overlapping_roi_edits_create_conflict_branch() -> TestResult {
     let ca = vault.commit_state(CommitInput {
         case_id: &case_id,
         branch: &branch,
-        expected_parent: Some(base.commit_id.clone()),
-        extra_parents: vec![],
+        expected_branch_head: Some(base.commit_id.clone()),
+        parents: vec![base.commit_id.clone()],
         volume: &volume,
         rois: &mut rois_a,
         edit_commands: &[],
@@ -156,8 +156,8 @@ fn overlapping_roi_edits_create_conflict_branch() -> TestResult {
     let cb = vault.commit_state(CommitInput {
         case_id: &case_id,
         branch: &branch_b,
-        expected_parent: Some(base.commit_id),
-        extra_parents: vec![],
+        expected_branch_head: None,
+        parents: vec![base.commit_id],
         volume: &volume,
         rois: &mut rois_b,
         edit_commands: &[],
@@ -227,7 +227,7 @@ proptest! {
                         if let (Ok(case_id), Ok(branch), Ok(actor)) = (case_id, branch, actor) {
                             let created = vault.create_case(case_id.clone(), None, "CT", "Prop");
                             prop_assert!(created.is_ok());
-                            let mut mask = VoxelMask::new_empty(geom.dims);
+                            let mut mask = VoxelMask::new_empty(geom.clone());
                             if let Ok(ref mut m) = mask {
                                 m.set(set_x, set_y, set_z, true);
                                 let mut rois = RoiSet::new();
@@ -238,8 +238,8 @@ proptest! {
                                 let c = vault.commit_state(CommitInput {
                                     case_id: &case_id,
                                     branch: &branch,
-                                    expected_parent: None,
-                                    extra_parents: vec![],
+                                    expected_branch_head: None,
+                                    parents: vec![],
                                     volume: &vol,
                                     rois: &mut rois,
                                     edit_commands: &[],

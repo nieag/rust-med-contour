@@ -384,10 +384,11 @@ impl McpServer {
                         )
                         .map_err(map_vault_err)?;
                 }
-                let expected_parent = vault
+                let expected_head = vault
                     .get_branch(&case_id, &branch)
                     .map_err(map_vault_err)?
                     .map(|b| b.head_commit_id);
+                let parents = expected_head.iter().cloned().collect();
                 let cmd_log: Vec<Value> = self
                     .session
                     .command_log
@@ -398,8 +399,8 @@ impl McpServer {
                     .commit_state(CommitInput {
                         case_id: &case_id,
                         branch: &branch,
-                        expected_parent,
-                        extra_parents: vec![],
+                        expected_branch_head: expected_head,
+                        parents,
                         volume: &self.session.volume,
                         rois: &mut self.session.rois,
                         edit_commands: &cmd_log,

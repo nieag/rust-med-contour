@@ -5,8 +5,8 @@ use med_cas::CasTier;
 use med_io::{PhantomKind, generate_phantom, read_nifti_file, read_nifti_mask_bytes};
 use med_roi::{RepresentationKind, RoiMetadata, RoiSet, RtRoiType};
 use med_vault_types::{
-    ActorId, BranchName, CaseId, FetchManifest, LockId, ProvenanceEdgeKind, ReleaseId, VaultError,
-    VaultResult,
+    ActorId, BlobKind, BranchName, CaseId, FetchManifest, LockId, ProvenanceEdgeKind, ReleaseId,
+    VaultError, VaultResult,
 };
 use serde::{Deserialize, Serialize};
 
@@ -79,8 +79,8 @@ pub fn run_vault_qa(out_dir: impl AsRef<Path>) -> VaultResult<VaultQaReport> {
     let c1 = va.commit_state(CommitInput {
         case_id: &case_id,
         branch: &branch,
-        expected_parent: None,
-        extra_parents: vec![],
+        expected_branch_head: None,
+        parents: vec![],
         volume: &volume,
         rois: &mut rois,
         edit_commands: &[serde_json::json!({"type": "load_phantom", "kind": "pelvis"})],
@@ -112,7 +112,7 @@ pub fn run_vault_qa(out_dir: impl AsRef<Path>) -> VaultResult<VaultQaReport> {
     let draft_roi = rois_draft.create_empty(
         RoiMetadata::new("DraftMargin", [255, 160, 0, 255], RtRoiType::Ptv),
         RepresentationKind::Voxel,
-        volume.geometry.dims,
+        &volume.geometry,
     )?;
     rois_draft
         .get_mut_or_err(draft_roi)?
@@ -121,11 +121,12 @@ pub fn run_vault_qa(out_dir: impl AsRef<Path>) -> VaultResult<VaultQaReport> {
             Ok(())
         })?;
 
+    let draft_branch = BranchName::new("draft/alice")?;
     let _draft_commit = va.commit_state(CommitInput {
         case_id: &case_id,
-        branch: &branch,
-        expected_parent: Some(c1.commit_id.clone()),
-        extra_parents: vec![],
+        branch: &draft_branch,
+        expected_branch_head: None,
+        parents: vec![c1.commit_id.clone()],
         volume: &volume,
         rois: &mut rois_draft,
         edit_commands: &[],
@@ -176,8 +177,8 @@ pub fn run_vault_qa(out_dir: impl AsRef<Path>) -> VaultResult<VaultQaReport> {
     let ca_2 = va.commit_state(CommitInput {
         case_id: &case_id,
         branch: &branch,
-        expected_parent: Some(head_a),
-        extra_parents: vec![],
+        expected_branch_head: Some(head_a),
+        parents: vec![c1.commit_id.clone()],
         volume: &volume,
         rois: &mut rois_a_edit,
         edit_commands: &[],
@@ -191,8 +192,8 @@ pub fn run_vault_qa(out_dir: impl AsRef<Path>) -> VaultResult<VaultQaReport> {
     let cb_2 = vb.commit_state(CommitInput {
         case_id: &case_id,
         branch: &branch,
-        expected_parent: Some(c1.commit_id.clone()),
-        extra_parents: vec![],
+        expected_branch_head: Some(c1.commit_id.clone()),
+        parents: vec![c1.commit_id.clone()],
         volume: &volume,
         rois: &mut rois_b_edit,
         edit_commands: &[],
@@ -287,11 +288,15 @@ pub fn run_vault_qa(out_dir: impl AsRef<Path>) -> VaultResult<VaultQaReport> {
             .to_string(),
     });
 
+    let _orphan = va
+        .cas()
+        .put(BlobKind::EditLog.tag(), b"orphaned-draft-blob")
+        .map_err(crate::codec::map_cas_err)?;
     let gc_report = va.gc_hot()?;
     let lock_still_valid = va.verify_lock(&lock_id).is_ok();
     checks.push(VaultQaCheck {
         name: "hot_gc_preserves_worm_locks".to_string(),
-        passed: lock_still_valid,
+        passed: lock_still_valid && gc_report.removed_blobs >= 1,
         detail: format!(
             "GC reclaimed {} hot blobs ({} bytes); WORM lock intact",
             gc_report.removed_blobs, gc_report.reclaimed_bytes

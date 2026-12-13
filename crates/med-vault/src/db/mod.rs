@@ -222,6 +222,26 @@ impl MetadataDb {
             return Ok(Err(actual));
         }
 
+        if let Some(ref ch) = current_head {
+            let is_ff: bool = tx
+                .query_row(
+                    "WITH RECURSIVE anc(cid) AS (
+                        SELECT ?1
+                        UNION
+                        SELECT cp.parent_id FROM commit_parents cp JOIN anc ON cp.commit_id = anc.cid
+                    )
+                    SELECT EXISTS(SELECT 1 FROM anc WHERE cid = ?2)",
+                    params![req.new_head.as_str(), ch],
+                    |row| row.get(0),
+                )
+                .map_err(map_db_err)?;
+            if !is_ff {
+                tx.commit().map_err(map_db_err)?;
+                let actual = CommitId::parse(ch)?;
+                return Ok(Err(Some(actual)));
+            }
+        }
+
         set_branch_head_tx(&tx, &req.case.case_id, &req.branch, &req.new_head, now_secs)?;
         for edge in &req.provenance_edges {
             insert_provenance_edge_tx(&tx, edge)?;
@@ -880,15 +900,55 @@ impl MetadataDb {
             .execute_batch("SAVEPOINT immutability_probe;")
             .map_err(map_db_err)?;
         let check = (|| -> VaultResult<()> {
+            guard
+                .execute(
+                    "INSERT OR IGNORE INTO cases (case_id, external_ref, modality, description, created_at)
+                     VALUES ('probe_case', NULL, 'CT', 'probe', 0)",
+                    [],
+                )
+                .map_err(map_db_err)?;
+            guard
+                .execute(
+                    "INSERT OR IGNORE INTO commits
+                     (commit_id, case_id, volume_id, roi_set_id, edit_log_id, author, message, tool_version, created_at)
+                     VALUES ('probe_commit', 'probe_case', 'probe_vol', 'probe_rois', NULL, 'probe', 'probe', 'probe', 0)",
+                    [],
+                )
+                .map_err(map_db_err)?;
+            guard
+                .execute(
+                    "INSERT OR IGNORE INTO locks
+                     (lock_id, commit_id, case_id, merkle_root, locked_by, reason, signature, signer_pubkey, locked_at)
+                     VALUES ('probe_lock', 'probe_commit', 'probe_case', 'probe_root', 'probe', 'probe', NULL, NULL, 0)",
+                    [],
+                )
+                .map_err(map_db_err)?;
+            guard
+                .execute(
+                    "INSERT OR IGNORE INTO releases
+                     (release_id, description, created_by, merkle_root, created_at)
+                     VALUES ('probe_release', 'probe', 'probe', 'probe_root', 0)",
+                    [],
+                )
+                .map_err(map_db_err)?;
+            guard
+                .execute(
+                    "INSERT INTO audit_log
+                     (prev_hash, entry_hash, actor, action, target_id, detail_json, created_at)
+                     VALUES ('probe_prev', 'probe_entry_hash_unique', 'probe', 'probe', 'probe', '{}', 0)",
+                    [],
+                )
+                .map_err(map_db_err)?;
+
             let probes = [
-                "UPDATE commits SET message = 'tamper'",
-                "DELETE FROM commits",
-                "UPDATE locks SET reason = 'tamper'",
-                "DELETE FROM locks",
-                "UPDATE releases SET description = 'tamper'",
-                "DELETE FROM releases",
-                "UPDATE audit_log SET action = 'tamper'",
-                "DELETE FROM audit_log",
+                "UPDATE commits SET message = 'tamper' WHERE commit_id = 'probe_commit'",
+                "DELETE FROM commits WHERE commit_id = 'probe_commit'",
+                "UPDATE locks SET reason = 'tamper' WHERE lock_id = 'probe_lock'",
+                "DELETE FROM locks WHERE lock_id = 'probe_lock'",
+                "UPDATE releases SET description = 'tamper' WHERE release_id = 'probe_release'",
+                "DELETE FROM releases WHERE release_id = 'probe_release'",
+                "UPDATE audit_log SET action = 'tamper' WHERE entry_hash = 'probe_entry_hash_unique'",
+                "DELETE FROM audit_log WHERE entry_hash = 'probe_entry_hash_unique'",
             ];
             for sql in probes {
                 let res = guard.execute(sql, []);

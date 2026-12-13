@@ -42,7 +42,8 @@ pub fn fetch_lock_to_dir(
 
     for (idx, pin) in sorted_pins.iter().enumerate() {
         let label_index = (idx + 1) as u16;
-        let mask = load_voxel_mask(vault.cas(), &pin.rasterized_mask_blob)?;
+        let raw_mask = load_voxel_mask(vault.cas(), &pin.rasterized_mask_blob)?;
+        let mask = raw_mask.resample_to(&volume.geometry)?;
         let base_slug = sanitize_filename(&pin.name);
         let file_stem = if used_names.insert(base_slug.clone()) {
             base_slug

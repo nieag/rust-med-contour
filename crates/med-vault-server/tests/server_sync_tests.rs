@@ -106,8 +106,8 @@ fn end_to_end_sync_rbac_lock_release_and_remote_fetch() -> TestResult {
     let c1 = alice_vault.commit_state(CommitInput {
         case_id: &case_id,
         branch: &branch,
-        expected_parent: None,
-        extra_parents: vec![],
+        expected_branch_head: None,
+        parents: vec![],
         volume: &volume,
         rois: &mut rois,
         edit_commands: &[],
@@ -126,8 +126,8 @@ fn end_to_end_sync_rbac_lock_release_and_remote_fetch() -> TestResult {
     let _ca = alice_vault.commit_state(CommitInput {
         case_id: &case_id,
         branch: &branch,
-        expected_parent: Some(c1.commit_id.clone()),
-        extra_parents: vec![],
+        expected_branch_head: Some(c1.commit_id.clone()),
+        parents: vec![c1.commit_id.clone()],
         volume: &volume,
         rois: &mut alice_rois,
         edit_commands: &[],
@@ -143,8 +143,8 @@ fn end_to_end_sync_rbac_lock_release_and_remote_fetch() -> TestResult {
     let _cb = bob_vault.commit_state(CommitInput {
         case_id: &case_id,
         branch: &branch,
-        expected_parent: Some(c1.commit_id),
-        extra_parents: vec![],
+        expected_branch_head: Some(c1.commit_id.clone()),
+        parents: vec![c1.commit_id],
         volume: &volume,
         rois: &mut bob_rois,
         edit_commands: &[],
@@ -169,8 +169,21 @@ fn end_to_end_sync_rbac_lock_release_and_remote_fetch() -> TestResult {
         .err();
     assert!(matches!(editor_lock_err, Some(VaultError::Forbidden(_))));
 
+    let viewer_branch = BranchName::new("draft/viewer_test")?;
+    let _vc = alice_vault.commit_state(CommitInput {
+        case_id: &case_id,
+        branch: &viewer_branch,
+        expected_branch_head: None,
+        parents: vec![],
+        volume: &volume,
+        rois: &mut alice_rois,
+        edit_commands: &[],
+        author: &alice,
+        message: "Viewer push forbidden check",
+        initial_provenance: vec![],
+    })?;
     let viewer_push_err = ml_client
-        .push(&alice_vault, &case_id, &branch, &alice, false)
+        .push(&alice_vault, &case_id, &viewer_branch, &alice, false)
         .err();
     assert!(matches!(viewer_push_err, Some(VaultError::Forbidden(_))));
 

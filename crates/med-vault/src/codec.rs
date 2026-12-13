@@ -202,10 +202,17 @@ pub fn ensure_rasterized_mask_blob(
     authoritative_blob: &ObjectId,
 ) -> VaultResult<(ObjectId, f64, usize)> {
     let is_voxel = roi.authoritative == RepresentationKind::Voxel;
-    let mask = roi.ensure_voxel(geom)?;
+    let raw_mask = roi.ensure_voxel(geom)?;
+    let aligned_mask;
+    let (mask, resampled) = if raw_mask.geometry != *geom {
+        aligned_mask = raw_mask.resample_to(geom)?;
+        (&aligned_mask, true)
+    } else {
+        (raw_mask, false)
+    };
     let voxel_count = mask.count_ones();
-    let volume_cc = mask.volume_cc(geom);
-    let blob_id = if is_voxel {
+    let volume_cc = mask.volume_cc();
+    let blob_id = if is_voxel && !resampled {
         authoritative_blob.clone()
     } else {
         store_json(cas, BlobKind::VoxelMask, mask)?

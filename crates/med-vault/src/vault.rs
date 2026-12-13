@@ -31,8 +31,8 @@ const TOOL_VERSION: &str = concat!("med-vault/", env!("CARGO_PKG_VERSION"));
 pub struct CommitInput<'a> {
     pub case_id: &'a CaseId,
     pub branch: &'a BranchName,
-    pub expected_parent: Option<CommitId>,
-    pub extra_parents: Vec<CommitId>,
+    pub expected_branch_head: Option<CommitId>,
+    pub parents: Vec<CommitId>,
     pub volume: &'a ImageVolume,
     pub rois: &'a mut RoiSet,
     pub edit_commands: &'a [serde_json::Value],
@@ -142,12 +142,9 @@ impl Vault {
         };
 
         let mut parents = Vec::new();
-        if let Some(ref p) = input.expected_parent {
-            parents.push(p.clone());
-        }
-        for ep in input.extra_parents {
-            if !parents.contains(&ep) {
-                parents.push(ep);
+        for p in input.parents {
+            if !parents.contains(&p) {
+                parents.push(p);
             }
         }
 
@@ -202,7 +199,7 @@ impl Vault {
         self.db.insert_commit_and_advance_branch(
             &commit,
             input.branch,
-            input.expected_parent.as_ref(),
+            input.expected_branch_head.as_ref(),
             &edges,
             input.author,
         )?;
@@ -246,6 +243,12 @@ impl Vault {
 
     pub fn list_branches(&self, case_id: Option<&CaseId>) -> VaultResult<Vec<BranchRef>> {
         self.db.list_branches(case_id)
+    }
+
+    /// Returns `true` when `ancestor` is reachable from `descendant` in the commit DAG.
+    pub fn is_ancestor(&self, ancestor: &CommitId, descendant: &CommitId) -> VaultResult<bool> {
+        let ancestors = self.db.ancestors_of(descendant)?;
+        Ok(ancestors.contains(ancestor))
     }
 
     pub fn commit_detail(&self, commit_id: &CommitId) -> VaultResult<CommitDetailResponse> {
@@ -535,11 +538,15 @@ impl Vault {
             )? {
                 let mut rois = merged_rois;
                 let vol = load_volume(&self.cas, &remote_commit.volume_id)?;
+                let current_head = self
+                    .db
+                    .get_branch(case_id, branch)?
+                    .map(|b| b.head_commit_id);
                 let merge_commit = self.commit_state(CommitInput {
                     case_id,
                     branch,
-                    expected_parent: Some(remote_commit_id.clone()),
-                    extra_parents: vec![local_commit_id.clone()],
+                    expected_branch_head: current_head,
+                    parents: vec![remote_commit_id.clone(), local_commit_id.clone()],
                     volume: &vol,
                     rois: &mut rois,
                     edit_commands: &[],

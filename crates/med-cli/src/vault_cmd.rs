@@ -222,14 +222,15 @@ pub fn run_vault_command(cmd: VaultCommands) -> Result<bool, Box<dyn std::error:
                     &vol.series_description,
                 )?;
             }
-            let expected_parent = v
+            let expected_head = v
                 .get_branch(&case_id, &branch_name)?
                 .map(|b| b.head_commit_id);
+            let parents = expected_head.iter().cloned().collect();
             let commit = v.commit_state(CommitInput {
                 case_id: &case_id,
                 branch: &branch_name,
-                expected_parent,
-                extra_parents: vec![],
+                expected_branch_head: expected_head,
+                parents,
                 volume: &vol,
                 rois: &mut rois,
                 edit_commands: &[],
@@ -266,14 +267,15 @@ pub fn run_vault_command(cmd: VaultCommands) -> Result<bool, Box<dyn std::error:
                     &vol.series_description,
                 )?;
             }
-            let expected_parent = v
+            let expected_head = v
                 .get_branch(&case_id, &branch_name)?
                 .map(|b| b.head_commit_id);
+            let parents = expected_head.iter().cloned().collect();
             let commit = v.commit_state(CommitInput {
                 case_id: &case_id,
                 branch: &branch_name,
-                expected_parent,
-                extra_parents: vec![],
+                expected_branch_head: expected_head,
+                parents,
                 volume: &vol,
                 rois: &mut rois,
                 edit_commands: &[],

@@ -56,8 +56,9 @@ impl RemoteVaultClient {
             ));
         }
         let http = Client::builder()
+            .no_proxy()
             .build()
-            .map_err(|e| VaultError::Transport(e.to_string()))?;
+            .map_err(|e| VaultError::Transport(format!("{e:?}")))?;
         Ok(Self {
             base_url: trimmed,
             token,
@@ -196,24 +197,33 @@ impl RemoteVaultClient {
             });
         }
 
-        let (resp, uploaded_blobs, uploaded_commits) =
-            self.try_push_head(local, case_id, branch, remote_head.clone(), &local_head)?;
+        let is_fast_forward = match &remote_head {
+            None => true,
+            Some(rh) => local.is_ancestor(rh, &local_head)?,
+        };
 
-        if resp.status == SyncPushStatus::Updated {
-            return Ok(PushOutcome::Updated {
-                head_commit_id: local_head,
-                uploaded_blobs,
-                uploaded_commits,
-            });
-        }
+        let mut uploaded_blobs = 0usize;
+        let server_head = if is_fast_forward {
+            let (resp, uploaded, uploaded_commits) =
+                self.try_push_head(local, case_id, branch, remote_head.clone(), &local_head)?;
+            uploaded_blobs += uploaded;
+            if resp.status == SyncPushStatus::Updated {
+                return Ok(PushOutcome::Updated {
+                    head_commit_id: local_head,
+                    uploaded_blobs,
+                    uploaded_commits,
+                });
+            }
+            resp.server_head
+        } else {
+            remote_head
+        };
 
         if !auto_merge {
-            return Ok(PushOutcome::RejectedConflict {
-                server_head: resp.server_head,
-            });
+            return Ok(PushOutcome::RejectedConflict { server_head });
         }
 
-        let Some(server_head) = resp.server_head else {
+        let Some(server_head) = server_head else {
             return Ok(PushOutcome::RejectedConflict { server_head: None });
         };
 
@@ -441,5 +451,5 @@ fn check_status(resp: &Response) -> VaultResult<()> {
 }
 
 fn map_reqwest_err(err: reqwest::Error) -> VaultError {
-    VaultError::Transport(err.to_string())
+    VaultError::Transport(format!("{err:?}"))
 }
