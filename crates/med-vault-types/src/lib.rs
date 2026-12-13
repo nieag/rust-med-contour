@@ -7,6 +7,7 @@ mod export;
 mod ids;
 mod model;
 mod sync;
+mod ws;
 
 pub use error::{VaultError, VaultResult};
 pub use export::{
@@ -25,3 +26,4 @@ pub use sync::{
     SyncNegotiateResponse, SyncPushRequest, SyncPushResponse, SyncPushStatus, UploadCommitRequest,
     VaultStatus,
 };
+pub use ws::{ClientWsMessage, CollabCursor, PeerPresence, PendingCommand, ServerWsMessage};
