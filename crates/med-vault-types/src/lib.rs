@@ -22,9 +22,9 @@ pub use model::{
 };
 pub use sync::{
     CommitDetailResponse, CreateLockRequest, CreateReleaseRequest, CreateTokenRequest,
-    CreateTokenResponse, SyncMissingBlobsRequest, SyncMissingBlobsResponse, SyncNegotiateRequest,
-    SyncNegotiateResponse, SyncPushRequest, SyncPushResponse, SyncPushStatus, UploadCommitRequest,
-    VaultStatus,
+    CreateTokenResponse, HubCaseEntry, HubCatalogResponse, HubRoomSnapshot,
+    SyncMissingBlobsRequest, SyncMissingBlobsResponse, SyncNegotiateRequest, SyncNegotiateResponse,
+    SyncPushRequest, SyncPushResponse, SyncPushStatus, UploadCommitRequest, VaultStatus,
 };
 pub use ws::{
     ClientWsMessage, CollabCursor, PeerPresence, PendingCommand, ServerWsMessage, SpatialPresence,

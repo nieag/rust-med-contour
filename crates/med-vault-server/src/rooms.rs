@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use med_vault_types::{
-    ActorId, BranchName, CaseId, CollabCursor, CommitId, LockId, PeerPresence, PendingCommand,
-    ReleaseId, ServerWsMessage, SpatialPresence,
+    ActorId, BranchName, CaseId, CollabCursor, CommitId, HubRoomSnapshot, LockId, PeerPresence,
+    PendingCommand, ReleaseId, ServerWsMessage, SpatialPresence,
 };
 use tokio::sync::broadcast;
 
@@ -254,6 +254,26 @@ impl RoomHub {
                 lock_count,
             });
         }
+    }
+
+    /// Returns a sorted snapshot of active collaboration rooms with peers or buffered commands.
+    pub fn active_room_snapshots(&self) -> Vec<HubRoomSnapshot> {
+        let guard = match self.rooms.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut out: Vec<HubRoomSnapshot> = guard
+            .iter()
+            .filter(|(_, room)| !room.peers.is_empty() || !room.pending_commands.is_empty())
+            .map(|(case_id, room)| HubRoomSnapshot {
+                case_id: case_id.clone(),
+                peer_count: room.peers.len(),
+                peer_actors: room.peers.values().map(|p| p.actor.clone()).collect(),
+                pending_commands: room.pending_commands.len(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.case_id.as_str().cmp(b.case_id.as_str()));
+        out
     }
 }
 

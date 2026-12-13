@@ -136,3 +136,37 @@ pub struct VaultStatus {
     pub audit_chain_valid: bool,
     pub signer_pubkey: Option<String>,
 }
+
+/// Live WebSocket collaboration room summary included in hub catalog responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubRoomSnapshot {
+    pub case_id: CaseId,
+    pub peer_count: usize,
+    pub peer_actors: Vec<ActorId>,
+    pub pending_commands: usize,
+}
+
+/// Aggregated case metadata, latest commit/ROIs, lockdown status, and live activity for the Vault Hub.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HubCaseEntry {
+    pub case: CaseRecord,
+    pub branches: Vec<BranchRef>,
+    pub commit_count: usize,
+    pub latest_commit: Option<CommitRecord>,
+    pub lock_count: usize,
+    pub latest_lock_id: Option<LockId>,
+    pub release_ids: Vec<ReleaseId>,
+    pub active_peers: Vec<ActorId>,
+    pub pending_commands: usize,
+    pub updated_at: i64,
+}
+
+/// Single-shot hub catalog snapshot powering search, filtering, and inspection across the vault.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HubCatalogResponse {
+    pub status: VaultStatus,
+    pub cases: Vec<HubCaseEntry>,
+    pub locks: Vec<LockRecord>,
+    pub releases: Vec<ReleaseRecord>,
+    pub active_rooms: Vec<HubRoomSnapshot>,
+}

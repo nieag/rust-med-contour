@@ -9,8 +9,8 @@ use med_io::{PhantomKind, generate_phantom, write_nifti_gz_bytes, write_rtstruct
 use med_vault::Vault;
 use med_vault_server::{ServerState, WsFrame, build_router, read_frame, write_frame};
 use med_vault_types::{
-    ActorId, BranchName, CaseId, ClientWsMessage, CollabCursor, CreateLockRequest, LockId, Role,
-    ServerWsMessage, SpatialPresence, UploadCommitRequest,
+    ActorId, BranchName, CaseId, ClientWsMessage, CollabCursor, CreateLockRequest,
+    HubCatalogResponse, LockId, Role, ServerWsMessage, SpatialPresence, UploadCommitRequest,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -284,6 +284,7 @@ fn websocket_live_collab_presence_late_join_and_lock_notifications() -> TestResu
             .await?;
         assert!(matches!(bob_branch, ServerWsMessage::BranchUpdated { .. }));
 
+        let base_url_hub = base_url.clone();
         let lock_req = CreateLockRequest {
             commit_id: commit.commit_id.clone(),
             reason: "Live WS lock".into(),
@@ -303,6 +304,32 @@ fn websocket_live_collab_presence_late_join_and_lock_notifications() -> TestResu
             .recv_until(|m| matches!(m, ServerWsMessage::VersionLocked { .. }))
             .await?;
         assert!(matches!(alice_lock, ServerWsMessage::VersionLocked { .. }));
+
+        let hub_tok = alice_tok.clone();
+        let hub: HubCatalogResponse = tokio::task::spawn_blocking(move || {
+            let http = reqwest::blocking::Client::builder().no_proxy().build()?;
+            http.get(format!("{base_url_hub}/v1/hub"))
+                .bearer_auth(&hub_tok)
+                .send()?
+                .json()
+        })
+        .await??;
+        assert!(hub.status.cases >= 1);
+        let hub_entry = hub
+            .cases
+            .iter()
+            .find(|c| c.case.case_id == case_id)
+            .ok_or("missing case in /v1/hub")?;
+        assert!(hub_entry.commit_count >= 1);
+        assert!(hub_entry.latest_commit.is_some());
+        assert!(hub_entry.lock_count >= 1);
+        assert!(hub_entry.active_peers.len() >= 2);
+        let room_snap = hub
+            .active_rooms
+            .iter()
+            .find(|r| r.case_id == case_id)
+            .ok_or("missing active room in /v1/hub")?;
+        assert!(room_snap.peer_count >= 2);
 
         let mut dave = TestWsClient::connect(addr, &charlie_tok).await?;
         dave.send(&ClientWsMessage::JoinRoom {
