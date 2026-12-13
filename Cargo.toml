@@ -15,7 +15,7 @@ members = [
     "crates/med-vault-server",
     "crates/xtask",
 ]
-exclude = ["apps/desktop/src-tauri"]
+exclude = ["apps/desktop/src-tauri", "apps/egui"]
 
 [workspace.package]
 version = "0.1.0"

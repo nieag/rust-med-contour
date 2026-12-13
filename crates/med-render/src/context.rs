@@ -1,9 +1,9 @@
 use med_core::{MedError, Result};
 
-/// Shared `wgpu` device, queue, and instance for headless native and browser canvas rendering.
+/// Shared `wgpu` device, queue, and optional instance for native, external `egui`, and browser rendering.
 #[derive(Debug)]
 pub struct GpuContext {
-    pub instance: wgpu::Instance,
+    pub instance: Option<wgpu::Instance>,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub adapter_name: String,
@@ -11,6 +11,21 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
+    /// Wraps an externally owned `wgpu` device and queue (such as `eframe`/`egui_wgpu`).
+    pub fn from_external(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_name: impl Into<String>,
+        backend_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            instance: None,
+            device,
+            queue,
+            adapter_name: adapter_name.into(),
+            backend_name: backend_name.into(),
+        }
+    }
     /// Initializes a headless native GPU context (Metal on macOS, Vulkan/DX12, or fallback).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new_headless() -> Result<Self> {
@@ -57,7 +72,7 @@ impl GpuContext {
             .map_err(|e| MedError::Render(format!("request_device failed: {e}")))?;
 
         Ok(Self {
-            instance,
+            instance: Some(instance),
             device,
             queue,
             adapter_name: info.name,
@@ -136,7 +151,7 @@ impl GpuContext {
         };
 
         let ctx = Self {
-            instance,
+            instance: Some(instance),
             device,
             queue,
             adapter_name,
