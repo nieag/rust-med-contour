@@ -1,170 +1,147 @@
 use med_core::{Result, VolumeGeometry};
 
+use crate::convert::sdf_mesh::{edt_3d_squared, smooth_sdf_3d, surface_nets_sdf};
 use crate::mesh::TriangleMesh;
 use crate::voxel::VoxelMask;
 
-/// Extracts a smooth, watertight 3D triangle mesh from a `VoxelMask` using 3D Surface Nets.
-pub fn voxel_to_mesh(mask: &VoxelMask, geom: &VolumeGeometry) -> Result<TriangleMesh> {
+const INF_DIST_SQ: f32 = 1.0e20;
+
+/// Extracts a smooth, watertight 3D triangle mesh from a `VoxelMask` on an ROI-local
+/// isotropic continuous SDF grid using 3D Euclidean Distance Transform + Surface Nets.
+pub fn voxel_to_mesh(mask: &VoxelMask) -> Result<TriangleMesh> {
     let Some((bmin, bmax)) = mask.bounding_box_ijk() else {
         return Ok(TriangleMesh::default());
     };
 
     let p0 = [
-        bmin[0] as isize - 1,
-        bmin[1] as isize - 1,
-        bmin[2] as isize - 1,
+        bmin[0] as isize - 2,
+        bmin[1] as isize - 2,
+        bmin[2] as isize - 2,
     ];
     let p1 = [
-        bmax[0] as isize + 1,
-        bmax[1] as isize + 1,
-        bmax[2] as isize + 1,
+        bmax[0] as isize + 2,
+        bmax[1] as isize + 2,
+        bmax[2] as isize + 2,
     ];
-    let sx = (p1[0] - p0[0] + 1) as usize;
-    let sy = (p1[1] - p0[1] + 1) as usize;
-    let sz = (p1[2] - p0[2] + 1) as usize;
+    let bx = (p1[0] - p0[0] + 1) as usize;
+    let by = (p1[1] - p0[1] + 1) as usize;
+    let bz = (p1[2] - p0[2] + 1) as usize;
+    let box_total = bx * by * bz;
 
-    let sample = |gx: usize, gy: usize, gz: usize| -> bool {
-        let i = p0[0] + gx as isize;
-        let j = p0[1] + gy as isize;
+    let mut d_out = vec![INF_DIST_SQ; box_total];
+    let mut d_in = vec![INF_DIST_SQ; box_total];
+
+    for gz in 0..bz {
         let k = p0[2] + gz as isize;
-        if i < 0 || j < 0 || k < 0 {
-            return false;
+        for gy in 0..by {
+            let j = p0[1] + gy as isize;
+            let row_base = gy * bx + gz * bx * by;
+            for gx in 0..bx {
+                let i = p0[0] + gx as isize;
+                let inside =
+                    i >= 0 && j >= 0 && k >= 0 && mask.get(i as usize, j as usize, k as usize);
+                if inside {
+                    d_out[row_base + gx] = 0.0;
+                } else {
+                    d_in[row_base + gx] = 0.0;
+                }
+            }
         }
-        mask.get(i as usize, j as usize, k as usize)
-    };
+    }
 
-    let cx_dim = sx - 1;
-    let cy_dim = sy - 1;
-    let cz_dim = sz - 1;
-    let cell_idx =
-        |cx: usize, cy: usize, cz: usize| -> usize { cx + cy * cx_dim + cz * cx_dim * cy_dim };
+    let sp = mask.geometry.spacing_mm;
+    edt_3d_squared(&mut d_out, [bx, by, bz], sp);
+    edt_3d_squared(&mut d_in, [bx, by, bz], sp);
 
-    let mut cell_vertex = vec![u32::MAX; cx_dim * cy_dim * cz_dim];
-    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut sdf_native = vec![0.0_f32; box_total];
+    for idx in 0..box_total {
+        sdf_native[idx] = d_out[idx].max(0.0).sqrt() - d_in[idx].max(0.0).sqrt();
+    }
 
-    const CUBE_EDGES: [(usize, usize); 12] = [
-        (0, 1),
-        (2, 3),
-        (4, 5),
-        (6, 7),
-        (0, 2),
-        (1, 3),
-        (4, 6),
-        (5, 7),
-        (0, 4),
-        (1, 5),
-        (2, 6),
-        (3, 7),
+    let min_sp = sp[0].min(sp[1]).min(sp[2]);
+    let desired_h = (min_sp * 0.5).clamp(0.5, 1.25);
+    let phys_ext = [
+        (bx - 1) as f64 * sp[0],
+        (by - 1) as f64 * sp[1],
+        (bz - 1) as f64 * sp[2],
     ];
+    let max_ext = phys_ext[0].max(phys_ext[1]).max(phys_ext[2]).max(1.0);
+    let h = desired_h.max(max_ext / 96.0);
 
-    for cz in 0..cz_dim {
-        for cy in 0..cy_dim {
-            for cx in 0..cx_dim {
-                let mut corners = [false; 8];
-                let mut mask_bits = 0u8;
-                for (c, corner) in corners.iter_mut().enumerate() {
-                    let dx = c & 1;
-                    let dy = (c >> 1) & 1;
-                    let dz = (c >> 2) & 1;
-                    let v = sample(cx + dx, cy + dy, cz + dz);
-                    *corner = v;
-                    if v {
-                        mask_bits |= 1 << c;
-                    }
-                }
-                if mask_bits == 0 || mask_bits == 255 {
-                    continue;
-                }
+    let lx = ((phys_ext[0] / h).ceil() as usize + 1).max(3);
+    let ly = ((phys_ext[1] / h).ceil() as usize + 1).max(3);
+    let lz = ((phys_ext[2] / h).ceil() as usize + 1).max(3);
+    let local_dims = [lx, ly, lz];
 
-                let mut sum = [0.0_f64; 3];
-                let mut crossings = 0usize;
-                for &(a, b) in &CUBE_EDGES {
-                    if corners[a] != corners[b] {
-                        let ax = (a & 1) as f64;
-                        let ay = ((a >> 1) & 1) as f64;
-                        let az = ((a >> 2) & 1) as f64;
-                        let bx = (b & 1) as f64;
-                        let by = ((b >> 1) & 1) as f64;
-                        let bz = ((b >> 2) & 1) as f64;
-                        sum[0] += 0.5 * (ax + bx);
-                        sum[1] += 0.5 * (ay + by);
-                        sum[2] += 0.5 * (az + bz);
-                        crossings += 1;
-                    }
-                }
-                let inv = 1.0 / crossings as f64;
-                let ijk = [
-                    p0[0] as f64 + cx as f64 + sum[0] * inv,
-                    p0[1] as f64 + cy as f64 + sum[1] * inv,
-                    p0[2] as f64 + cz as f64 + sum[2] * inv,
-                ];
-                let lps = geom.ijk_to_lps(ijk);
-                let v_id = positions.len() as u32;
-                positions.push([lps[0] as f32, lps[1] as f32, lps[2] as f32]);
-                cell_vertex[cell_idx(cx, cy, cz)] = v_id;
+    let local_origin = mask
+        .geometry
+        .ijk_to_lps([p0[0] as f64, p0[1] as f64, p0[2] as f64]);
+    let local_geom = VolumeGeometry::with_direction(
+        local_dims,
+        local_origin,
+        [h, h, h],
+        mask.geometry.direction,
+    )?;
+
+    let mut local_sdf = resample_sdf_trilinear(&sdf_native, [bx, by, bz], sp, local_dims, h);
+    smooth_sdf_3d(&mut local_sdf, local_dims);
+    surface_nets_sdf(&local_sdf, &local_geom)
+}
+
+fn resample_sdf_trilinear(
+    src: &[f32],
+    src_dims: [usize; 3],
+    src_sp: [f64; 3],
+    dst_dims: [usize; 3],
+    dst_h: f64,
+) -> Vec<f32> {
+    let [sx, sy, sz] = src_dims;
+    let [dx, dy, dz] = dst_dims;
+    let mut dst = vec![0.0_f32; dx * dy * dz];
+    let s_xy = sx * sy;
+
+    let sample = |i: usize, j: usize, k: usize| -> f32 { src[i + j * sx + k * s_xy] };
+
+    for kz in 0..dz {
+        let fz = ((kz as f64 * dst_h) / src_sp[2]).clamp(0.0, (sz - 1) as f64);
+        let k0 = (fz.floor() as usize).min(sz - 1);
+        let k1 = (k0 + 1).min(sz - 1);
+        let tz = (fz - k0 as f64) as f32;
+
+        for jy in 0..dy {
+            let fy = ((jy as f64 * dst_h) / src_sp[1]).clamp(0.0, (sy - 1) as f64);
+            let j0 = (fy.floor() as usize).min(sy - 1);
+            let j1 = (j0 + 1).min(sy - 1);
+            let ty = (fy - j0 as f64) as f32;
+            let row_base = jy * dx + kz * dx * dy;
+
+            for ix in 0..dx {
+                let fx = ((ix as f64 * dst_h) / src_sp[0]).clamp(0.0, (sx - 1) as f64);
+                let i0 = (fx.floor() as usize).min(sx - 1);
+                let i1 = (i0 + 1).min(sx - 1);
+                let tx = (fx - i0 as f64) as f32;
+
+                let c000 = sample(i0, j0, k0);
+                let c100 = sample(i1, j0, k0);
+                let c010 = sample(i0, j1, k0);
+                let c110 = sample(i1, j1, k0);
+                let c001 = sample(i0, j0, k1);
+                let c101 = sample(i1, j0, k1);
+                let c011 = sample(i0, j1, k1);
+                let c111 = sample(i1, j1, k1);
+
+                let c00 = c000 + tx * (c100 - c000);
+                let c10 = c010 + tx * (c110 - c010);
+                let c01 = c001 + tx * (c101 - c001);
+                let c11 = c011 + tx * (c111 - c011);
+
+                let c0 = c00 + ty * (c10 - c00);
+                let c1 = c01 + ty * (c11 - c01);
+
+                dst[row_base + ix] = c0 + tz * (c1 - c0);
             }
         }
     }
 
-    let mut indices: Vec<u32> = Vec::new();
-    let emit_quad = |indices: &mut Vec<u32>, a: u32, b: u32, c: u32, d: u32, flip: bool| {
-        if a == u32::MAX || b == u32::MAX || c == u32::MAX || d == u32::MAX {
-            return;
-        }
-        if !flip {
-            indices.extend_from_slice(&[a, b, c, a, c, d]);
-        } else {
-            indices.extend_from_slice(&[a, c, b, a, d, c]);
-        }
-    };
-
-    for cz in 1..cz_dim {
-        for cy in 1..cy_dim {
-            for cx in 0..cx_dim {
-                let s0 = sample(cx, cy, cz);
-                let s1 = sample(cx + 1, cy, cz);
-                if s0 != s1 {
-                    let a = cell_vertex[cell_idx(cx, cy - 1, cz - 1)];
-                    let b = cell_vertex[cell_idx(cx, cy, cz - 1)];
-                    let c = cell_vertex[cell_idx(cx, cy, cz)];
-                    let d = cell_vertex[cell_idx(cx, cy - 1, cz)];
-                    emit_quad(&mut indices, a, b, c, d, !s0);
-                }
-            }
-        }
-    }
-
-    for cz in 1..cz_dim {
-        for cy in 0..cy_dim {
-            for cx in 1..cx_dim {
-                let s0 = sample(cx, cy, cz);
-                let s1 = sample(cx, cy + 1, cz);
-                if s0 != s1 {
-                    let a = cell_vertex[cell_idx(cx - 1, cy, cz - 1)];
-                    let b = cell_vertex[cell_idx(cx - 1, cy, cz)];
-                    let c = cell_vertex[cell_idx(cx, cy, cz)];
-                    let d = cell_vertex[cell_idx(cx, cy, cz - 1)];
-                    emit_quad(&mut indices, a, b, c, d, !s0);
-                }
-            }
-        }
-    }
-
-    for cz in 0..cz_dim {
-        for cy in 1..cy_dim {
-            for cx in 1..cx_dim {
-                let s0 = sample(cx, cy, cz);
-                let s1 = sample(cx, cy, cz + 1);
-                if s0 != s1 {
-                    let a = cell_vertex[cell_idx(cx - 1, cy - 1, cz)];
-                    let b = cell_vertex[cell_idx(cx, cy - 1, cz)];
-                    let c = cell_vertex[cell_idx(cx, cy, cz)];
-                    let d = cell_vertex[cell_idx(cx - 1, cy, cz)];
-                    emit_quad(&mut indices, a, b, c, d, !s0);
-                }
-            }
-        }
-    }
-
-    Ok(TriangleMesh::new(positions, indices))
+    dst
 }

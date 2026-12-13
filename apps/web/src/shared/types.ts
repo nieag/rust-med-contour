@@ -13,6 +13,16 @@ export interface VolumeSummary {
   hu_range: [number, number];
 }
 
+export interface PlaneFrame {
+  origin_lps: [number, number, number];
+  u_axis: [number, number, number];
+  v_axis: [number, number, number];
+  normal: [number, number, number];
+  width_mm: number;
+  height_mm: number;
+  slice_step_mm: number;
+}
+
 export interface WindowLevel {
   center: number;
   width: number;
@@ -27,6 +37,11 @@ export interface ViewState {
   show_voxel_fill: boolean;
   show_contours: boolean;
   show_crosshair: boolean;
+  oblique_enabled: boolean;
+  oblique_tilt_x_deg: number;
+  oblique_tilt_y_deg: number;
+  oblique_spin_z_deg: number;
+  oblique_offset_mm: number;
 }
 
 export interface CacheStatus {
@@ -73,6 +88,8 @@ export interface PickResult {
   slice_index: number | null;
   ijk: [number, number, number] | null;
   lps: [number, number, number] | null;
+  is_oblique: boolean;
+  oblique_frame: PlaneFrame | null;
 }
 
 export type EditCommand =
@@ -160,6 +177,29 @@ export type EditCommand =
       show_voxel_fill: boolean;
       show_contours: boolean;
       show_crosshair: boolean;
+    }
+  | {
+      type: "set_oblique_plane";
+      enabled: boolean;
+      tilt_x_deg: number;
+      tilt_y_deg: number;
+      spin_z_deg: number;
+      offset_mm: number;
+    }
+  | {
+      type: "oblique_contour_brush";
+      roi_id: number;
+      frame: PlaneFrame;
+      center_lps: [number, number, number];
+      prev_lps: [number, number, number] | null;
+      radius_mm: number;
+      erase: boolean;
+    }
+  | {
+      type: "oblique_add_polygon";
+      roi_id: number;
+      frame: PlaneFrame;
+      points_lps: [number, number, number][];
     }
   | { type: "undo" }
   | { type: "redo" };

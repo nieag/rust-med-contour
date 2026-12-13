@@ -1,13 +1,97 @@
 use std::collections::BTreeMap;
 
+use glam::DVec3;
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::float::single::SingleFloatOverlay;
 use serde::{Deserialize, Serialize};
 
-use med_core::{SlicePlane, VolumeGeometry};
+use med_core::{PlaneFrame, SlicePlane, VolumeGeometry};
 
 use crate::convert::extract_loops_2d;
+
+/// Orientation and slice spacing of a parallel planar contour stack in LPS mm.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ContourPlaneBasis {
+    pub origin_lps: [f64; 3],
+    pub u_axis: [f64; 3],
+    pub v_axis: [f64; 3],
+    pub normal: [f64; 3],
+    pub slice_step_mm: f64,
+}
+
+impl ContourPlaneBasis {
+    /// Constructs a parallel stack basis matching `frame`.
+    pub fn from_frame(frame: &PlaneFrame) -> Self {
+        Self {
+            origin_lps: frame.origin_lps,
+            u_axis: frame.u_axis,
+            v_axis: frame.v_axis,
+            normal: frame.normal,
+            slice_step_mm: frame.slice_step_mm.max(0.25),
+        }
+    }
+
+    /// Standard axial stack basis matching a reference `VolumeGeometry`.
+    pub fn axial_from_geom(geom: &VolumeGeometry) -> Self {
+        Self {
+            origin_lps: geom.origin_lps,
+            u_axis: geom.direction[0],
+            v_axis: geom.direction[1],
+            normal: geom.direction[2],
+            slice_step_mm: geom.spacing_mm[2].max(0.25),
+        }
+    }
+
+    /// Returns `true` if `frame` shares the same slice normal axis (parallel or anti-parallel).
+    #[inline]
+    pub fn is_parallel_to(&self, frame: &PlaneFrame) -> bool {
+        frame.is_parallel_to_normal(self.normal)
+    }
+
+    /// Signed perpendicular distance of `plane_origin_lps` along this stack's normal (mm).
+    #[inline]
+    pub fn plane_offset_mm(&self, plane_origin_lps: [f64; 3]) -> f64 {
+        (DVec3::from(plane_origin_lps) - DVec3::from(self.origin_lps)).dot(DVec3::from(self.normal))
+    }
+
+    /// Nearest integer slice index `k` corresponding to `plane_origin_lps`.
+    #[inline]
+    pub fn slice_index_for(&self, plane_origin_lps: [f64; 3]) -> i32 {
+        (self.plane_offset_mm(plane_origin_lps) / self.slice_step_mm).round() as i32
+    }
+
+    /// Projects a 3D LPS point onto in-plane `(u, v)` millimeter coordinates.
+    #[inline]
+    pub fn lps_to_uv(&self, lps: [f64; 3]) -> [f64; 2] {
+        let rel = DVec3::from(lps) - DVec3::from(self.origin_lps);
+        [
+            rel.dot(DVec3::from(self.u_axis)),
+            rel.dot(DVec3::from(self.v_axis)),
+        ]
+    }
+
+    /// Maps `(u, v)` millimeters on slice `slice_k` back to 3D LPS coordinates.
+    #[inline]
+    pub fn uvk_to_lps(&self, u: f64, v: f64, slice_k: i32) -> [f64; 3] {
+        let o = DVec3::from(self.origin_lps);
+        let w = slice_k as f64 * self.slice_step_mm;
+        (o + DVec3::from(self.u_axis) * u
+            + DVec3::from(self.v_axis) * v
+            + DVec3::from(self.normal) * w)
+            .to_array()
+    }
+}
+
+/// Parameters for a 2D contour-native brush/eraser stroke on an arbitrary `PlaneFrame`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObliqueBrushStroke {
+    pub frame: PlaneFrame,
+    pub center_lps: [f64; 3],
+    pub prev_lps: Option<[f64; 3]>,
+    pub radius_mm: f64,
+    pub erase: bool,
+}
 
 /// Parameters for a 2D contour-native brush or eraser stroke.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,12 +141,36 @@ impl ContourPolygon {
             self.points_lps.reverse();
         }
     }
+
+    /// Signed planar polygon area in `(u, v)` coordinates projected onto `basis`.
+    pub fn signed_area_mm2_on(&self, basis: &ContourPlaneBasis) -> f64 {
+        if self.points_lps.len() < 3 {
+            return 0.0;
+        }
+        let mut sum = 0.0;
+        let n = self.points_lps.len();
+        for i in 0..n {
+            let p0 = basis.lps_to_uv(self.points_lps[i]);
+            let p1 = basis.lps_to_uv(self.points_lps[(i + 1) % n]);
+            sum += p0[0] * p1[1] - p1[0] * p0[1];
+        }
+        sum * 0.5
+    }
+
+    /// Ensures counter-clockwise winding in `basis`'s `(u, v)` plane.
+    pub fn ensure_ccw_on(&mut self, basis: &ContourPlaneBasis) {
+        if self.signed_area_mm2_on(basis) < 0.0 {
+            self.points_lps.reverse();
+        }
+    }
 }
 
-/// Slice-indexed collection of axial closed planar contour loops.
+/// Slice-indexed collection of parallel closed planar contour loops (`None` basis = Axial CT grid).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContourSet {
     pub slices: BTreeMap<i32, Vec<ContourPolygon>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<ContourPlaneBasis>,
 }
 
 impl ContourSet {
@@ -92,15 +200,90 @@ impl ContourSet {
             .sum()
     }
 
-    /// Hole-aware contour volume in cubic centimeters (`sum(slice_area_mm2) * slice_thickness_mm / 1000`).
+    /// Effective plane basis (explicit oblique basis or standard axial geometry).
+    pub fn effective_basis(&self, geom: &VolumeGeometry) -> ContourPlaneBasis {
+        self.basis
+            .unwrap_or_else(|| ContourPlaneBasis::axial_from_geom(geom))
+    }
+
+    /// Adds a closed polygon on `frame` if stack is empty or parallel; returns `false` if re-aligned.
+    pub fn add_polygon_on_plane_frame(
+        &mut self,
+        geom: &VolumeGeometry,
+        frame: &PlaneFrame,
+        points_lps: Vec<[f64; 3]>,
+    ) -> bool {
+        if points_lps.len() < 3 {
+            return true;
+        }
+        if self.slices.is_empty() {
+            self.basis = if frame.is_axis_aligned_axial() {
+                None
+            } else {
+                Some(ContourPlaneBasis::from_frame(frame))
+            };
+        }
+        let basis = self.effective_basis(geom);
+        if !basis.is_parallel_to(frame) {
+            return false;
+        }
+        let slice_k = basis.slice_index_for(frame.origin_lps);
+        let projected: Vec<[f64; 3]> = points_lps
+            .into_iter()
+            .map(|p| {
+                let [u, v] = basis.lps_to_uv(p);
+                basis.uvk_to_lps(u, v, slice_k)
+            })
+            .collect();
+        let mut poly = ContourPolygon::new(projected);
+        poly.ensure_ccw_on(&basis);
+        self.slices.entry(slice_k).or_default().push(poly);
+        true
+    }
+
+    /// Applies a 2D contour brush/eraser stroke on `frame` if empty or parallel; returns `false`
+    /// when `frame` is tilted to a non-parallel axis (triggering mesh-bridge promotion).
+    pub fn brush_on_plane_frame(
+        &mut self,
+        geom: &VolumeGeometry,
+        stroke: ObliqueBrushStroke,
+    ) -> bool {
+        if stroke.radius_mm <= 0.1 {
+            return true;
+        }
+        if self.slices.is_empty() {
+            if stroke.erase {
+                return true;
+            }
+            self.basis = if stroke.frame.is_axis_aligned_axial() {
+                None
+            } else {
+                Some(ContourPlaneBasis::from_frame(&stroke.frame))
+            };
+        }
+        let basis = self.effective_basis(geom);
+        if !basis.is_parallel_to(&stroke.frame) {
+            return false;
+        }
+        let slice_k = basis.slice_index_for(stroke.frame.origin_lps);
+        let c_uv = basis.lps_to_uv(stroke.center_lps);
+        let clip_uv = match stroke.prev_lps {
+            Some(prev) => build_capsule_xy(basis.lps_to_uv(prev), c_uv, stroke.radius_mm),
+            None => build_circle_xy(c_uv, stroke.radius_mm),
+        };
+        self.apply_boolean_on_slice_basis(&basis, slice_k, &clip_uv, stroke.erase);
+        true
+    }
+
+    /// Hole-aware contour volume in cubic centimeters (`sum(slice_area_mm2) * slice_step_mm / 1000`).
     pub fn volume_cc(&self, geom: &VolumeGeometry) -> f64 {
-        let dz = geom.spacing_mm[2];
+        let basis = self.effective_basis(geom);
         let total_area: f64 = self
             .slices
             .values()
-            .map(|polys| slice_area_mm2_axial(polys))
+            .map(|polys| slice_area_mm2_on(polys, &basis))
             .sum();
-        total_area * dz / 1000.0
+        total_area * basis.slice_step_mm / 1000.0
     }
 
     /// Applies a 2D circular or capsule brush/eraser stroke directly to planar contours.
@@ -143,6 +326,77 @@ impl ContourSet {
                     self.apply_boolean_on_slice(k as i32, z_lps, &clip_xy, stroke.erase);
                 }
             }
+        }
+    }
+
+    fn apply_boolean_on_slice_basis(
+        &mut self,
+        basis: &ContourPlaneBasis,
+        slice_k: i32,
+        clip_uv: &[[f64; 2]],
+        erase: bool,
+    ) {
+        if clip_uv.len() < 3 {
+            return;
+        }
+        let existing = self.slices.get(&slice_k);
+        let subj: Vec<Vec<[f64; 2]>> = existing
+            .map(|polys| {
+                polys
+                    .iter()
+                    .filter(|p| p.points_lps.len() >= 3)
+                    .map(|p| p.points_lps.iter().map(|&pt| basis.lps_to_uv(pt)).collect())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if subj.is_empty() {
+            if !erase {
+                let pts = clip_uv
+                    .iter()
+                    .map(|&[u, v]| basis.uvk_to_lps(u, v, slice_k))
+                    .collect();
+                let mut poly = ContourPolygon::new(pts);
+                poly.ensure_ccw_on(basis);
+                self.slices.entry(slice_k).or_default().push(poly);
+            }
+            return;
+        }
+
+        let rule = if erase {
+            OverlayRule::Difference
+        } else {
+            OverlayRule::Union
+        };
+        let clip_vec = clip_uv.to_vec();
+        let shapes = subj.overlay(&clip_vec, rule, FillRule::EvenOdd);
+        let mut out_polys = Vec::new();
+        for shape in shapes {
+            for (ring_idx, ring) in shape.into_iter().enumerate() {
+                if ring.len() < 3 {
+                    continue;
+                }
+                let mut pts: Vec<[f64; 3]> = ring
+                    .into_iter()
+                    .map(|[u, v]| basis.uvk_to_lps(u, v, slice_k))
+                    .collect();
+                let mut poly = ContourPolygon::new(pts.clone());
+                let area = poly.signed_area_mm2_on(basis);
+                if area.abs() < 0.05 {
+                    continue;
+                }
+                if (ring_idx == 0 && area < 0.0) || (ring_idx > 0 && area > 0.0) {
+                    pts.reverse();
+                    poly = ContourPolygon::new(pts);
+                }
+                out_polys.push(poly);
+            }
+        }
+
+        if out_polys.is_empty() {
+            self.slices.remove(&slice_k);
+        } else {
+            self.slices.insert(slice_k, out_polys);
         }
     }
 
@@ -483,17 +737,17 @@ fn polygon_area_abs_2d(pts: &[[f64; 2]]) -> f64 {
     (sum * 0.5).abs()
 }
 
-fn slice_area_mm2_axial(polys: &[ContourPolygon]) -> f64 {
+fn slice_area_mm2_on(polys: &[ContourPolygon], basis: &ContourPlaneBasis) -> f64 {
     if polys.is_empty() {
         return 0.0;
     }
     if polys.len() == 1 {
-        return polys[0].area_mm2_axial();
+        return polys[0].signed_area_mm2_on(basis).abs();
     }
     let subj: Vec<Vec<[f64; 2]>> = polys
         .iter()
         .filter(|p| p.points_lps.len() >= 3)
-        .map(|p| p.points_lps.iter().map(|pt| [pt[0], pt[1]]).collect())
+        .map(|p| p.points_lps.iter().map(|&pt| basis.lps_to_uv(pt)).collect())
         .collect();
     if subj.is_empty() {
         return 0.0;
@@ -510,7 +764,7 @@ fn slice_area_mm2_axial(polys: &[ContourPolygon]) -> f64 {
         .sum()
 }
 
-fn build_circle_xy(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
+pub fn build_circle_xy(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
     const N: usize = 32;
     (0..N)
         .map(|i| {
@@ -520,7 +774,7 @@ fn build_circle_xy(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
         .collect()
 }
 
-fn build_capsule_xy(a: [f64; 2], b: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
+pub fn build_capsule_xy(a: [f64; 2], b: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
     let dist = (dx * dx + dy * dy).sqrt();

@@ -11,10 +11,12 @@ mod structure;
 mod types;
 mod voxel;
 
-pub use contour::{ContourBrushStroke, ContourPolygon, ContourSet};
+pub use contour::{
+    ContourBrushStroke, ContourPlaneBasis, ContourPolygon, ContourSet, ObliqueBrushStroke,
+};
 pub use convert::{
     contour_to_mesh, contour_to_voxel, extract_loops_2d, mesh_to_contour, mesh_to_voxel,
-    slice_mesh_on_plane, voxel_to_contour, voxel_to_mesh,
+    slice_mesh_on_plane, slice_mesh_on_plane_frame, voxel_to_contour, voxel_to_mesh,
 };
 pub use mesh::TriangleMesh;
 pub use set::RoiSet;

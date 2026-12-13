@@ -1,7 +1,7 @@
-use med_core::{SlicePlane, VolumeGeometry};
+use med_core::{PlaneFrame, SlicePlane, VolumeGeometry};
 use med_roi::{
-    BooleanOp, ContourBrushStroke, ContourPolygon, RepresentationKind, RoiId, RoiMetadata,
-    RoiStructure, RtRoiType, VoxelMask,
+    BooleanOp, ContourBrushStroke, ContourPolygon, ObliqueBrushStroke, RepresentationKind, RoiId,
+    RoiMetadata, RoiStructure, RtRoiType, VoxelMask,
 };
 use proptest::prelude::*;
 
@@ -89,10 +89,13 @@ proptest! {
         rb in 3.0f64..10.0,
     ) {
         if let Ok(geom) = VolumeGeometry::axis_aligned([20, 20, 20], [-19.0, -19.0, -19.0], [2.0, 2.0, 2.0])
-            && let (Ok(mut a), Ok(mut b)) = (VoxelMask::new_empty(geom.dims), VoxelMask::new_empty(geom.dims))
+            && let (Ok(mut a), Ok(mut b)) = (
+                VoxelMask::new_empty(geom.clone()),
+                VoxelMask::new_empty(geom.clone()),
+            )
         {
-            a.paint_sphere_lps(&geom, [ax, ay, 0.0], ra, true);
-            b.paint_sphere_lps(&geom, [bx, by, 0.0], rb, true);
+            a.paint_sphere_lps([ax, ay, 0.0], ra, true);
+            b.paint_sphere_lps([bx, by, 0.0], rb, true);
 
             prop_assert!((a.dice(&a) - 1.0).abs() < 1e-12);
             prop_assert!((a.dice(&b) - b.dice(&a)).abs() < 1e-12);
@@ -115,9 +118,9 @@ proptest! {
         steps in prop::collection::vec(roi_step_strategy(), 3..14)
     ) {
         if let Ok(geom) = VolumeGeometry::axis_aligned([24, 24, 24], [-23.0, -23.0, -23.0], [2.0, 2.0, 2.0])
-            && let Ok(mut seed) = VoxelMask::new_empty(geom.dims)
+            && let Ok(mut seed) = VoxelMask::new_empty(geom.clone())
         {
-            seed.paint_sphere_lps(&geom, [0.0, 0.0, 0.0], 10.0, true);
+            seed.paint_sphere_lps([0.0, 0.0, 0.0], 10.0, true);
             let mut roi = RoiStructure::from_voxel(
                 RoiId(1),
                 RoiMetadata::new("PropROI", [245, 76, 76, 255], RtRoiType::Gtv),
@@ -127,7 +130,7 @@ proptest! {
             for step in steps {
                 let res = match step {
                     RoiStep::PaintSphere { center, radius, add } => roi.mutate_voxel(&geom, |m| {
-                        m.paint_sphere_lps(&geom, center, radius, add);
+                        m.paint_sphere_lps(center, radius, add);
                         Ok(())
                     }),
                     RoiStep::AddContour { k, radius } => {
@@ -203,6 +206,59 @@ proptest! {
                         prop_assert!((idx as usize) < m.positions.len());
                     }
                     prop_assert!(m.signed_volume_cc() >= -1e-3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oblique_slab_csg_preserves_opposite_hemisphere_at_arbitrary_angles(
+        tilt_x in -70.0f64..70.0,
+        tilt_y in -70.0f64..70.0,
+        spin_z in -180.0f64..180.0,
+    ) {
+        if let Ok(geom) = VolumeGeometry::axis_aligned([40, 40, 40], [-39.0, -39.0, -39.0], [2.0, 2.0, 2.0])
+            && let Ok(mut seed) = VoxelMask::new_empty(geom.clone())
+        {
+            seed.paint_sphere_lps([0.0, 0.0, 0.0], 16.0, true);
+            let mut roi = RoiStructure::from_voxel(
+                RoiId(1),
+                RoiMetadata::new("ObliqueProp", [255, 0, 0, 255], RtRoiType::Gtv),
+                seed,
+            );
+            if let Ok(orig_mesh) = roi.ensure_mesh(&geom) {
+                let orig_vol = orig_mesh.signed_volume_cc();
+                let frame = PlaneFrame::from_euler_deg(&geom, [0.0, 0.0, 0.0], tilt_x, tilt_y, spin_z);
+                let brush_center = [
+                    frame.u_axis[0] * 14.0,
+                    frame.u_axis[1] * 14.0,
+                    frame.u_axis[2] * 14.0,
+                ];
+                let res = roi.apply_oblique_brush(
+                    &geom,
+                    ObliqueBrushStroke {
+                        frame,
+                        center_lps: brush_center,
+                        prev_lps: None,
+                        radius_mm: 7.0,
+                        erase: false,
+                    },
+                );
+                prop_assert!(res.is_ok());
+                if let Ok(after) = roi.ensure_mesh(&geom) {
+                    prop_assert!(after.signed_volume_cc() > orig_vol);
+                    let mut min_u = f64::INFINITY;
+                    let mut max_u = f64::NEG_INFINITY;
+                    for &p in &after.positions {
+                        let [u, _] = frame.lps_to_uv_mm([p[0] as f64, p[1] as f64, p[2] as f64]);
+                        min_u = min_u.min(u);
+                        max_u = max_u.max(u);
+                    }
+                    prop_assert!(
+                        (min_u + 16.0).abs() < 1.2,
+                        "opposite pole drifted: min_u={min_u:.2} vs -16.0"
+                    );
+                    prop_assert!(max_u > 18.5, "brushed pole did not extend: max_u={max_u:.2}");
                 }
             }
         }

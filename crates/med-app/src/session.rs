@@ -7,7 +7,7 @@ use med_io::{
 };
 use med_render::ViewState;
 use med_roi::{
-    CacheStatus, ContourBrushStroke, ContourPolygon, RepresentationKind, RoiId, RoiMetadata,
+    CacheStatus, ContourBrushStroke, ObliqueBrushStroke, RepresentationKind, RoiId, RoiMetadata,
     RoiMetrics, RoiSet, RtRoiType, VoxelMask,
 };
 
@@ -129,7 +129,7 @@ impl WorkspaceSession {
                 let id = self.rois.create_empty(
                     RoiMetadata::new(name.clone(), *color, *rt_type),
                     *backend,
-                    geom.dims,
+                    &geom,
                 )?;
                 self.last_created_roi_id = Some(id);
             }
@@ -155,7 +155,7 @@ impl WorkspaceSession {
                 self.push_undo();
                 let roi = self.rois.get_mut_or_err(*roi_id)?;
                 roi.mutate_voxel(&geom, |mask| {
-                    mask.paint_sphere_lps(&geom, *center_lps, *radius_mm, !*erase);
+                    mask.paint_sphere_lps(*center_lps, *radius_mm, !*erase);
                     Ok(())
                 })?;
             }
@@ -171,7 +171,6 @@ impl WorkspaceSession {
                 let roi = self.rois.get_mut_or_err(*roi_id)?;
                 roi.mutate_voxel(&geom, |mask| {
                     mask.paint_circle_on_plane(
-                        &geom,
                         *plane,
                         *slice_index,
                         *center_lps,
@@ -192,20 +191,17 @@ impl WorkspaceSession {
             } => {
                 self.push_undo();
                 let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.mutate_contour(&geom, |contours| {
-                    contours.brush_2d(
-                        &geom,
-                        ContourBrushStroke {
-                            plane: *plane,
-                            slice_index: *slice_index,
-                            center_lps: *center_lps,
-                            prev_lps: *prev_lps,
-                            radius_mm: *radius_mm,
-                            erase: *erase,
-                        },
-                    );
-                    Ok(())
-                })?;
+                roi.apply_orthogonal_brush(
+                    &geom,
+                    ContourBrushStroke {
+                        plane: *plane,
+                        slice_index: *slice_index,
+                        center_lps: *center_lps,
+                        prev_lps: *prev_lps,
+                        radius_mm: *radius_mm,
+                        erase: *erase,
+                    },
+                )?;
             }
             EditCommand::ThresholdRoi {
                 roi_id,
@@ -226,7 +222,7 @@ impl WorkspaceSession {
                 self.push_undo();
                 let roi = self.rois.get_mut_or_err(*roi_id)?;
                 roi.mutate_voxel(&geom, |mask| {
-                    *mask = mask.apply_margin_mm(&geom, *margin_mm)?;
+                    *mask = mask.apply_margin_mm(*margin_mm)?;
                     Ok(())
                 })?;
             }
@@ -250,10 +246,7 @@ impl WorkspaceSession {
                 }
                 self.push_undo();
                 let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.mutate_contour(&geom, |contours| {
-                    contours.add_polygon(*slice_index, ContourPolygon::new(points_lps.clone()));
-                    Ok(())
-                })?;
+                roi.apply_orthogonal_polygon(&geom, *slice_index, points_lps.clone())?;
             }
             EditCommand::NudgeContour {
                 roi_id,
@@ -343,6 +336,54 @@ impl WorkspaceSession {
                 self.view_state.show_voxel_fill = *show_voxel_fill;
                 self.view_state.show_contours = *show_contours;
                 self.view_state.show_crosshair = *show_crosshair;
+            }
+            EditCommand::SetObliquePlane {
+                enabled,
+                tilt_x_deg,
+                tilt_y_deg,
+                spin_z_deg,
+                offset_mm,
+            } => {
+                self.view_state.oblique_enabled = *enabled;
+                self.view_state.oblique_tilt_x_deg = tilt_x_deg.clamp(-90.0, 90.0);
+                self.view_state.oblique_tilt_y_deg = tilt_y_deg.clamp(-90.0, 90.0);
+                self.view_state.oblique_spin_z_deg = spin_z_deg.clamp(-180.0, 180.0);
+                self.view_state.oblique_offset_mm = offset_mm.clamp(-250.0, 250.0);
+            }
+            EditCommand::ObliqueContourBrush {
+                roi_id,
+                frame,
+                center_lps,
+                prev_lps,
+                radius_mm,
+                erase,
+            } => {
+                self.push_undo();
+                let roi = self.rois.get_mut_or_err(*roi_id)?;
+                roi.apply_oblique_brush(
+                    &geom,
+                    ObliqueBrushStroke {
+                        frame: *frame,
+                        center_lps: *center_lps,
+                        prev_lps: *prev_lps,
+                        radius_mm: *radius_mm,
+                        erase: *erase,
+                    },
+                )?;
+            }
+            EditCommand::ObliqueAddPolygon {
+                roi_id,
+                frame,
+                points_lps,
+            } => {
+                if points_lps.len() < 3 {
+                    return Err(MedError::InvalidRoi(
+                        "polygon requires at least 3 LPS points".into(),
+                    ));
+                }
+                self.push_undo();
+                let roi = self.rois.get_mut_or_err(*roi_id)?;
+                roi.apply_oblique_polygon(&geom, frame, points_lps.clone())?;
             }
             EditCommand::Undo => {
                 let prev = self

@@ -5,9 +5,9 @@ use serde::Serialize;
 use tauri::State;
 
 use med_app::{EditCommand, SessionSummary, WorkspaceSession, run_visual_qa as run_qa_suite};
-use med_core::SlicePlane;
+use med_core::{PlaneFrame, SlicePlane};
 use med_io::PhantomKind;
-use med_render::{ViewportRenderer, ViewportTarget};
+use med_render::{QuadPick, ViewportRenderer, ViewportTarget};
 
 struct AppState {
     session: Mutex<WorkspaceSession>,
@@ -21,6 +21,8 @@ struct PickResult {
     slice_index: Option<usize>,
     ijk: Option<[f64; 3]>,
     lps: Option<[f64; 3]>,
+    is_oblique: bool,
+    oblique_frame: Option<PlaneFrame>,
 }
 
 #[tauri::command]
@@ -55,19 +57,28 @@ fn screen_to_lps(
     let s = state.session.lock().map_err(|e| e.to_string())?;
     let pick = ViewportRenderer::quad_pick(
         &s.volume,
-        s.view_state.crosshair_ijk,
+        &s.view_state,
         norm_x,
         norm_y,
         width.max(2),
         height.max(2),
     );
     Ok(match pick {
-        Some((plane, slice_index, ijk, lps)) => PickResult {
+        Some(QuadPick {
+            plane,
+            slice_index,
+            ijk,
+            lps,
+            is_oblique,
+            oblique_frame,
+        }) => PickResult {
             hit: true,
             plane: Some(plane),
             slice_index: Some(slice_index),
             ijk: Some(ijk),
             lps: Some(lps),
+            is_oblique,
+            oblique_frame,
         },
         None => PickResult {
             hit: false,
@@ -75,6 +86,8 @@ fn screen_to_lps(
             slice_index: None,
             ijk: None,
             lps: None,
+            is_oblique: false,
+            oblique_frame: None,
         },
     })
 }

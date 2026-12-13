@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use med_core::SlicePlane;
+use med_core::{PlaneFrame, SlicePlane};
 use med_io::PhantomKind;
 use med_roi::{BooleanOp, RepresentationKind, RoiId, RtRoiType};
 
@@ -118,6 +118,26 @@ pub enum EditCommand {
         show_voxel_fill: bool,
         show_contours: bool,
         show_crosshair: bool,
+    },
+    SetObliquePlane {
+        enabled: bool,
+        tilt_x_deg: f64,
+        tilt_y_deg: f64,
+        spin_z_deg: f64,
+        offset_mm: f64,
+    },
+    ObliqueContourBrush {
+        roi_id: RoiId,
+        frame: PlaneFrame,
+        center_lps: [f64; 3],
+        prev_lps: Option<[f64; 3]>,
+        radius_mm: f64,
+        erase: bool,
+    },
+    ObliqueAddPolygon {
+        roi_id: RoiId,
+        frame: PlaneFrame,
+        points_lps: Vec<[f64; 3]>,
     },
     Undo,
     Redo,

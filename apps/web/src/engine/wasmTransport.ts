@@ -55,7 +55,17 @@ export class WasmTransport implements EngineTransport {
   }
 
   async screenToLps(normX: number, normY: number): Promise<PickResult> {
-    if (!this.wb) return { hit: false, plane: null, slice_index: null, ijk: null, lps: null };
+    if (!this.wb) {
+      return {
+        hit: false,
+        plane: null,
+        slice_index: null,
+        ijk: null,
+        lps: null,
+        is_oblique: false,
+        oblique_frame: null,
+      };
+    }
     return JSON.parse(this.wb.screen_to_lps(normX, normY)) as PickResult;
   }
 

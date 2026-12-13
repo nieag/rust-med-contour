@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::coord::VolumeGeometry;
 use crate::error::{MedError, Result};
-use crate::plane::SlicePlane;
+use crate::plane::{PlaneFrame, SlicePlane};
 
 /// 3D scalar medical image volume stored in linear `i + j * nx + k * nx * ny` order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -143,6 +143,98 @@ impl ImageVolume {
         Ok((u_dim, v_dim, out))
     }
 
+    /// Resamples a 2D slice `(out_w, out_h, row_major_hu)` along an arbitrary `PlaneFrame`.
+    pub fn extract_oblique_slice(
+        &self,
+        frame: &PlaneFrame,
+        out_w: usize,
+        out_h: usize,
+    ) -> Result<(usize, usize, Vec<f32>)> {
+        if out_w < 2 || out_h < 2 {
+            return Err(MedError::InvalidGeometry(format!(
+                "oblique slice size must be >= 2x2, got {out_w}x{out_h}"
+            )));
+        }
+        let tl = self.geometry.lps_to_ijk(frame.norm_uv_to_lps(0.0, 0.0));
+        let tr = self.geometry.lps_to_ijk(frame.norm_uv_to_lps(1.0, 0.0));
+        let bl = self.geometry.lps_to_ijk(frame.norm_uv_to_lps(0.0, 1.0));
+
+        let inv_w = 1.0 / ((out_w - 1) as f64);
+        let inv_h = 1.0 / ((out_h - 1) as f64);
+        let du = [
+            (tr[0] - tl[0]) * inv_w,
+            (tr[1] - tl[1]) * inv_w,
+            (tr[2] - tl[2]) * inv_w,
+        ];
+        let dv = [
+            (bl[0] - tl[0]) * inv_h,
+            (bl[1] - tl[1]) * inv_h,
+            (bl[2] - tl[2]) * inv_h,
+        ];
+
+        let [nx, ny, nz] = self.geometry.dims;
+        let max_i = (nx - 1) as f64;
+        let max_j = (ny - 1) as f64;
+        let max_k = (nz - 1) as f64;
+        let xy = nx * ny;
+        let vox = &self.voxels;
+
+        let mut out = Vec::with_capacity(out_w * out_h);
+        for row in 0..out_h {
+            let rf = row as f64;
+            let row_x = tl[0] + dv[0] * rf;
+            let row_y = tl[1] + dv[1] * rf;
+            let row_z = tl[2] + dv[2] * rf;
+            for col in 0..out_w {
+                let cf = col as f64;
+                let fx = row_x + du[0] * cf;
+                let fy = row_y + du[1] * cf;
+                let fz = row_z + du[2] * cf;
+
+                if fx < 0.0 || fy < 0.0 || fz < 0.0 || fx > max_i || fy > max_j || fz > max_k {
+                    out.push(-1000.0);
+                    continue;
+                }
+
+                let i0 = (fx.floor() as usize).min(nx - 1);
+                let j0 = (fy.floor() as usize).min(ny - 1);
+                let k0 = (fz.floor() as usize).min(nz - 1);
+                let i1 = (i0 + 1).min(nx - 1);
+                let j1 = (j0 + 1).min(ny - 1);
+                let k1 = (k0 + 1).min(nz - 1);
+
+                let tx = (fx - i0 as f64) as f32;
+                let ty = (fy - j0 as f64) as f32;
+                let tz = (fz - k0 as f64) as f32;
+
+                let base0 = j0 * nx + k0 * xy;
+                let base1 = j1 * nx + k0 * xy;
+                let base2 = j0 * nx + k1 * xy;
+                let base3 = j1 * nx + k1 * xy;
+
+                let c000 = vox[base0 + i0];
+                let c100 = vox[base0 + i1];
+                let c010 = vox[base1 + i0];
+                let c110 = vox[base1 + i1];
+                let c001 = vox[base2 + i0];
+                let c101 = vox[base2 + i1];
+                let c011 = vox[base3 + i0];
+                let c111 = vox[base3 + i1];
+
+                let c00 = c000 + (c100 - c000) * tx;
+                let c10 = c010 + (c110 - c010) * tx;
+                let c01 = c001 + (c101 - c001) * tx;
+                let c11 = c011 + (c111 - c011) * tx;
+
+                let c0 = c00 + (c10 - c00) * ty;
+                let c1 = c01 + (c11 - c01) * ty;
+
+                out.push(c0 + (c1 - c0) * tz);
+            }
+        }
+        Ok((out_w, out_h, out))
+    }
+
     /// Returns `(min_hu, max_hu)` across all finite voxels.
     pub fn min_max_hu(&self) -> (f32, f32) {
         let mut min_v = f32::INFINITY;
@@ -165,7 +257,36 @@ impl ImageVolume {
 mod tests {
     use super::ImageVolume;
     use crate::coord::VolumeGeometry;
-    use crate::plane::SlicePlane;
+    use crate::plane::{PlaneFrame, SlicePlane};
+
+    #[test]
+    fn extract_oblique_slice_samples_tilted_plane() {
+        let geom =
+            VolumeGeometry::axis_aligned([32, 32, 32], [-31.0, -31.0, -31.0], [2.0, 2.0, 2.0])
+                .expect("geom");
+        let mut vol = ImageVolume::filled(geom.clone(), -1000.0, "CT", "oblique").expect("vol");
+        for k in 0..32 {
+            for j in 0..32 {
+                for i in 0..32 {
+                    let [x, y, z] = geom.ijk_to_lps([i as f64, j as f64, k as f64]);
+                    if x * x + y * y + z * z <= 14.0_f64.powi(2) {
+                        vol.set(i, j, k, 200.0);
+                    }
+                }
+            }
+        }
+        let frame = PlaneFrame::from_euler_deg(&geom, [0.0, 0.0, 0.0], 35.0, -25.0, 10.0);
+        let (w, h, slice) = vol
+            .extract_oblique_slice(&frame, 64, 64)
+            .expect("oblique slice");
+        assert_eq!((w, h), (64, 64));
+        let center_val = slice[32 * 64 + 32];
+        assert!(
+            center_val > 150.0,
+            "expected sphere interior > 150 HU, got {center_val}"
+        );
+        assert!(slice[0] < -900.0);
+    }
 
     #[test]
     fn extract_slice_orientations() {

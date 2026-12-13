@@ -32,6 +32,7 @@ export function App() {
           setTool={wb.setTool}
           brushRadius={wb.brushRadius}
           setBrushRadius={wb.setBrushRadius}
+          viewState={wb.session?.view_state ?? null}
           selectedRoi={selectedRoi}
           otherRois={otherRois}
           onCommand={wb.dispatch}

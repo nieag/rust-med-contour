@@ -8,7 +8,7 @@ use med_app::{EditCommand, WorkspaceSession};
 #[cfg(target_arch = "wasm32")]
 use med_io::PhantomKind;
 #[cfg(target_arch = "wasm32")]
-use med_render::{GpuContext, RenderSurfaceDesc, ViewportRenderer, ViewportTarget};
+use med_render::{GpuContext, QuadPick, RenderSurfaceDesc, ViewportRenderer, ViewportTarget};
 #[cfg(target_arch = "wasm32")]
 use serde::Serialize;
 #[cfg(target_arch = "wasm32")]
@@ -22,6 +22,8 @@ struct PickResult {
     slice_index: Option<usize>,
     ijk: Option<[f64; 3]>,
     lps: Option<[f64; 3]>,
+    is_oblique: bool,
+    oblique_frame: Option<med_core::PlaneFrame>,
 }
 
 /// WebAssembly workbench binding `WorkspaceSession` + `wgpu` WebGPU/WebGL2 canvas surface.
@@ -156,19 +158,28 @@ impl WasmWorkbench {
     pub fn screen_to_lps(&self, norm_x: f64, norm_y: f64) -> String {
         let pick = ViewportRenderer::quad_pick(
             &self.session.volume,
-            self.session.view_state.crosshair_ijk,
+            &self.session.view_state,
             norm_x,
             norm_y,
             self.config.width,
             self.config.height,
         );
         let res = match pick {
-            Some((plane, slice_index, ijk, lps)) => PickResult {
+            Some(QuadPick {
+                plane,
+                slice_index,
+                ijk,
+                lps,
+                is_oblique,
+                oblique_frame,
+            }) => PickResult {
                 hit: true,
                 plane: Some(plane),
                 slice_index: Some(slice_index),
                 ijk: Some(ijk),
                 lps: Some(lps),
+                is_oblique,
+                oblique_frame,
             },
             None => PickResult {
                 hit: false,
@@ -176,9 +187,12 @@ impl WasmWorkbench {
                 slice_index: None,
                 ijk: None,
                 lps: None,
+                is_oblique: false,
+                oblique_frame: None,
             },
         };
-        serde_json::to_string(&res).unwrap_or_else(|_| "{\"hit\":false}".to_string())
+        serde_json::to_string(&res)
+            .unwrap_or_else(|_| "{\"hit\":false,\"is_oblique\":false}".to_string())
     }
 
     pub fn gpu_info(&self) -> String {

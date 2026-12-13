@@ -2,16 +2,18 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_arch = "wasm32"))]
 use med_core::MedError;
-use med_core::{ImageVolume, Result, SlicePlane, WindowLevel};
+use med_core::{ImageVolume, PlaneFrame, Result, SlicePlane, VolumeGeometry, WindowLevel};
 use med_roi::RoiSet;
 
 use crate::context::GpuContext;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::hud::encode_rgba_png;
 use crate::mesh_pass::{MeshFrame, MeshPass};
-use crate::mpr_pass::{MprFrame, MprPass, compute_aspect_scale};
+use crate::mpr_pass::{
+    MprFrame, MprPass, ObliqueFrame, compute_aspect_scale, compute_aspect_scale_mm,
+};
 
-/// Interactive viewport camera, window/level, and overlay state.
+/// Interactive viewport camera, window/level, oblique plane, and overlay state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewState {
     pub crosshair_ijk: [usize; 3],
@@ -22,6 +24,16 @@ pub struct ViewState {
     pub show_voxel_fill: bool,
     pub show_contours: bool,
     pub show_crosshair: bool,
+    #[serde(default)]
+    pub oblique_enabled: bool,
+    #[serde(default)]
+    pub oblique_tilt_x_deg: f64,
+    #[serde(default)]
+    pub oblique_tilt_y_deg: f64,
+    #[serde(default)]
+    pub oblique_spin_z_deg: f64,
+    #[serde(default)]
+    pub oblique_offset_mm: f64,
 }
 
 impl ViewState {
@@ -35,7 +47,26 @@ impl ViewState {
             show_voxel_fill: false,
             show_contours: true,
             show_crosshair: true,
+            oblique_enabled: false,
+            oblique_tilt_x_deg: 0.0,
+            oblique_tilt_y_deg: 0.0,
+            oblique_spin_z_deg: 0.0,
+            oblique_offset_mm: 0.0,
         }
+    }
+
+    /// Computes the active oblique `PlaneFrame` anchored at `geom.center_ijk()` in LPS mm.
+    pub fn active_oblique_frame(&self, geom: &VolumeGeometry) -> PlaneFrame {
+        let c_ijk = geom.center_ijk();
+        let center_lps = geom.ijk_to_lps([c_ijk[0] as f64, c_ijk[1] as f64, c_ijk[2] as f64]);
+        PlaneFrame::from_euler_deg(
+            geom,
+            center_lps,
+            self.oblique_tilt_x_deg,
+            self.oblique_tilt_y_deg,
+            self.oblique_spin_z_deg,
+        )
+        .offset_along_normal(self.oblique_offset_mm)
     }
 }
 
@@ -44,8 +75,20 @@ impl ViewState {
 #[serde(rename_all = "snake_case")]
 pub enum ViewportTarget {
     Mpr(SlicePlane),
+    Oblique,
     Mesh3D,
     Quad,
+}
+
+/// Physical and plane hit metadata returned from 2D quadrant picking.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuadPick {
+    pub plane: SlicePlane,
+    pub slice_index: usize,
+    pub ijk: [f64; 3],
+    pub lps: [f64; 3],
+    pub is_oblique: bool,
+    pub oblique_frame: Option<PlaneFrame>,
 }
 
 /// Render target dimensions and viewport layout selector.
@@ -172,6 +215,20 @@ impl ViewportRenderer {
                     rois,
                 )?;
             }
+            ViewportTarget::Oblique => {
+                let frame = ObliqueFrame {
+                    vp_rect: [0, 0, w, h],
+                    view_state,
+                };
+                self.mpr_pass.render_oblique_into(
+                    &self.ctx,
+                    &mut encoder,
+                    target_view,
+                    &frame,
+                    volume,
+                    rois,
+                )?;
+            }
             ViewportTarget::Mesh3D => {
                 let frame = MeshFrame {
                     vp_rect: [0, 0, w, h],
@@ -196,8 +253,36 @@ impl ViewportRenderer {
                 let right_w = w.saturating_sub(right_x);
                 let bottom_h = h.saturating_sub(bottom_y);
 
+                if view_state.oblique_enabled {
+                    let ob_frame = ObliqueFrame {
+                        vp_rect: [0, 0, half_w, half_h],
+                        view_state,
+                    };
+                    self.mpr_pass.render_oblique_into(
+                        &self.ctx,
+                        &mut encoder,
+                        target_view,
+                        &ob_frame,
+                        volume,
+                        rois,
+                    )?;
+                } else {
+                    let ax_frame = MprFrame {
+                        vp_rect: [0, 0, half_w, half_h],
+                        plane: SlicePlane::Axial,
+                        view_state,
+                    };
+                    self.mpr_pass.render_into(
+                        &self.ctx,
+                        &mut encoder,
+                        target_view,
+                        &ax_frame,
+                        volume,
+                        rois,
+                    )?;
+                }
+
                 for (rect, plane) in [
-                    ([0, 0, half_w, half_h], SlicePlane::Axial),
                     ([right_x, 0, right_w, half_h], SlicePlane::Coronal),
                     ([0, bottom_y, half_w, bottom_h], SlicePlane::Sagittal),
                 ] {
@@ -240,14 +325,45 @@ impl ViewportRenderer {
     /// and continuous `(ijk, lps)` coordinates (or `None` if outside image / in 3D quadrant).
     pub fn quad_pick(
         volume: &ImageVolume,
-        crosshair_ijk: [usize; 3],
+        view_state: &ViewState,
         norm_x: f64,
         norm_y: f64,
         vp_w: u32,
         vp_h: u32,
-    ) -> Option<(SlicePlane, usize, [f64; 3], [f64; 3])> {
+    ) -> Option<QuadPick> {
         let half_w = vp_w / 2;
         let half_h = vp_h / 2;
+        if view_state.oblique_enabled && norm_x < 0.5 && norm_y < 0.5 {
+            let local_u = norm_x * 2.0;
+            let local_v = norm_y * 2.0;
+            let frame = view_state.active_oblique_frame(&volume.geometry);
+            let (scale_x, scale_y) = compute_aspect_scale_mm(
+                frame.width_mm,
+                frame.height_mm,
+                half_w.max(1),
+                half_h.max(1),
+            );
+            let u_norm = (local_u - 0.5) / scale_x as f64 + 0.5;
+            let v_norm = (local_v - 0.5) / scale_y as f64 + 0.5;
+            if !(0.0..=1.0).contains(&u_norm) || !(0.0..=1.0).contains(&v_norm) {
+                return None;
+            }
+            let lps = frame.norm_uv_to_lps(u_norm, v_norm);
+            let ijk = volume.geometry.lps_to_ijk(lps);
+            let slice_index = ijk[2]
+                .round()
+                .clamp(0.0, volume.geometry.dims[2].saturating_sub(1) as f64)
+                as usize;
+            return Some(QuadPick {
+                plane: SlicePlane::Axial,
+                slice_index,
+                ijk,
+                lps,
+                is_oblique: true,
+                oblique_frame: Some(frame),
+            });
+        }
+
         let (plane, local_u, local_v, q_w, q_h) = if norm_x < 0.5 && norm_y < 0.5 {
             (
                 SlicePlane::Axial,
@@ -283,10 +399,17 @@ impl ViewportRenderer {
         if !(0.0..=1.0).contains(&u_norm) || !(0.0..=1.0).contains(&v_norm) {
             return None;
         }
-        let slice_idx = plane.slice_from_crosshair(&volume.geometry, crosshair_ijk);
-        let ijk = plane.norm_uv_to_ijk_f64(volume.geometry.dims, slice_idx, u_norm, v_norm);
+        let slice_index = plane.slice_from_crosshair(&volume.geometry, view_state.crosshair_ijk);
+        let ijk = plane.norm_uv_to_ijk_f64(volume.geometry.dims, slice_index, u_norm, v_norm);
         let lps = volume.geometry.ijk_to_lps(ijk);
-        Some((plane, slice_idx, ijk, lps))
+        Some(QuadPick {
+            plane,
+            slice_index,
+            ijk,
+            lps,
+            is_oblique: false,
+            oblique_frame: None,
+        })
     }
 
     /// Renders offscreen to a tightly packed RGBA8 buffer (`width * height * 4` bytes).

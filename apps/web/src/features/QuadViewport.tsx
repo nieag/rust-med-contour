@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import type { EngineTransport } from "../engine";
 import { useViewportSurface } from "../framework";
-import type { EditCommand, SessionSummary, SlicePlane, ToolMode } from "../shared";
+import type { EditCommand, PlaneFrame, SessionSummary, SlicePlane, ToolMode } from "../shared";
 
 interface QuadViewportProps {
   transport: EngineTransport;
@@ -40,11 +40,21 @@ export function QuadViewport({
     lastLps: [number, number, number] | null;
     lastSlice: number | null;
     lastPlane: SlicePlane | null;
-  }>({ mode: null, lastX: 0, lastY: 0, lastLps: null, lastSlice: null, lastPlane: null });
+    lastObliqueKey: string | null;
+  }>({
+    mode: null,
+    lastX: 0,
+    lastY: 0,
+    lastLps: null,
+    lastSlice: null,
+    lastPlane: null,
+    lastObliqueKey: null,
+  });
 
   const [draftPointsLps, setDraftPointsLps] = useState<[number, number, number][]>([]);
   const [draftScreenPts, setDraftScreenPts] = useState<[number, number][]>([]);
   const [draftSlice, setDraftSlice] = useState<number | null>(null);
+  const [draftObliqueFrame, setDraftObliqueFrame] = useState<PlaneFrame | null>(null);
   const [cursorRing, setCursorRing] = useState<CursorRing | null>(null);
 
   useViewportSurface(transport, wrapRef, canvasRef, onSessionUpdate, onError);
@@ -77,12 +87,24 @@ export function QuadViewport({
     const qH = h * 0.5;
     const [dx, dy, dz] = session.volume.dims;
     const [sxMm, syMm, szMm] = session.volume.spacing_mm;
-    const [physW, physH] =
-      nx < 0.5 && ny < 0.5
-        ? [dx * sxMm, dy * syMm]
-        : nx >= 0.5 && ny < 0.5
-          ? [dx * sxMm, dz * szMm]
-          : [dy * syMm, dz * szMm];
+    let physW: number;
+    let physH: number;
+    if (nx < 0.5 && ny < 0.5) {
+      if (session.view_state.oblique_enabled) {
+        const span = Math.max(dx * sxMm, dy * syMm, dz * szMm, 10) * 1.15;
+        physW = span;
+        physH = span;
+      } else {
+        physW = dx * sxMm;
+        physH = dy * syMm;
+      }
+    } else if (nx >= 0.5 && ny < 0.5) {
+      physW = dx * sxMm;
+      physH = dz * szMm;
+    } else {
+      physW = dy * syMm;
+      physH = dz * szMm;
+    }
     const pxPerMm = Math.min(qW / Math.max(1, physW), qH / Math.max(1, physH));
     setCursorRing({
       x: sx,
@@ -93,17 +115,27 @@ export function QuadViewport({
   };
 
   const commitDraftContour = () => {
-    if (selectedRoiId && draftSlice !== null && draftPointsLps.length >= 3) {
-      onCommand({
-        type: "add_contour_polygon",
-        roi_id: selectedRoiId,
-        slice_index: draftSlice,
-        points_lps: draftPointsLps,
-      });
+    if (selectedRoiId && draftPointsLps.length >= 3) {
+      if (draftObliqueFrame) {
+        onCommand({
+          type: "oblique_add_polygon",
+          roi_id: selectedRoiId,
+          frame: draftObliqueFrame,
+          points_lps: draftPointsLps,
+        });
+      } else if (draftSlice !== null) {
+        onCommand({
+          type: "add_contour_polygon",
+          roi_id: selectedRoiId,
+          slice_index: draftSlice,
+          points_lps: draftPointsLps,
+        });
+      }
     }
     setDraftPointsLps([]);
     setDraftScreenPts([]);
     setDraftSlice(null);
+    setDraftObliqueFrame(null);
   };
 
   const applyToolAt = async (nx: number, ny: number, isClick: boolean, sx: number, sy: number) => {
@@ -121,14 +153,36 @@ export function QuadViewport({
     if (!selectedRoiId) return;
 
     if (tool === "brush" || tool === "eraser") {
+      if (pick.is_oblique && pick.oblique_frame) {
+        const obKey = `${pick.oblique_frame.origin_lps.map((v) => v.toFixed(2)).join(",")}`;
+        const sameOblique = !isClick && draggingRef.current.lastObliqueKey === obKey;
+        const prevLps = sameOblique ? draggingRef.current.lastLps : null;
+        draggingRef.current.lastLps = pick.lps;
+        draggingRef.current.lastObliqueKey = obKey;
+        draggingRef.current.lastSlice = null;
+        draggingRef.current.lastPlane = null;
+        onCommand({
+          type: "oblique_contour_brush",
+          roi_id: selectedRoiId,
+          frame: pick.oblique_frame,
+          center_lps: pick.lps,
+          prev_lps: prevLps,
+          radius_mm: brushRadius,
+          erase: tool === "eraser",
+        });
+        return;
+      }
+
       const sameSlice =
         !isClick &&
+        draggingRef.current.lastObliqueKey === null &&
         draggingRef.current.lastPlane === pick.plane &&
         draggingRef.current.lastSlice === pick.slice_index;
       const prevLps = sameSlice ? draggingRef.current.lastLps : null;
       draggingRef.current.lastLps = pick.lps;
       draggingRef.current.lastSlice = pick.slice_index;
       draggingRef.current.lastPlane = pick.plane;
+      draggingRef.current.lastObliqueKey = null;
 
       onCommand({
         type: "contour_brush_2d",
@@ -140,17 +194,27 @@ export function QuadViewport({
         radius_mm: brushRadius,
         erase: tool === "eraser",
       });
-    } else if (tool === "contour_draw" && isClick && pick.plane === "axial") {
-      const pointLps = pick.lps;
-      setDraftSlice(pick.slice_index);
-      setDraftPointsLps((prev) => [...prev, pointLps]);
-      setDraftScreenPts((prev) => [...prev, [sx, sy]]);
+    } else if (tool === "contour_draw" && isClick) {
+      if (pick.is_oblique && pick.oblique_frame) {
+        const pointLps = pick.lps;
+        setDraftObliqueFrame(pick.oblique_frame);
+        setDraftSlice(null);
+        setDraftPointsLps((prev) => [...prev, pointLps]);
+        setDraftScreenPts((prev) => [...prev, [sx, sy]]);
+      } else if (pick.plane === "axial") {
+        const pointLps = pick.lps;
+        setDraftObliqueFrame(null);
+        setDraftSlice(pick.slice_index);
+        setDraftPointsLps((prev) => [...prev, pointLps]);
+        setDraftScreenPts((prev) => [...prev, [sx, sy]]);
+      }
     } else if (tool === "deform") {
-      const sameSlice =
-        !isClick &&
-        draggingRef.current.lastPlane === pick.plane &&
-        draggingRef.current.lastSlice === pick.slice_index;
-      const prevLps = sameSlice ? draggingRef.current.lastLps : null;
+      const targetKey = pick.is_oblique && pick.oblique_frame
+        ? `ob_${pick.oblique_frame.origin_lps.map((v) => v.toFixed(2)).join(",")}`
+        : `${pick.plane}_${pick.slice_index}`;
+      const samePlane = !isClick && draggingRef.current.lastObliqueKey === targetKey;
+      const prevLps = samePlane ? draggingRef.current.lastLps : null;
+      draggingRef.current.lastObliqueKey = targetKey;
       draggingRef.current.lastPlane = pick.plane;
       draggingRef.current.lastSlice = pick.slice_index;
       if (prevLps) {
@@ -191,6 +255,7 @@ export function QuadViewport({
         lastLps: null,
         lastSlice: null,
         lastPlane: null,
+        lastObliqueKey: null,
       };
       return;
     }
@@ -202,6 +267,7 @@ export function QuadViewport({
         lastLps: null,
         lastSlice: null,
         lastPlane: null,
+        lastObliqueKey: null,
       };
       return;
     }
@@ -212,6 +278,7 @@ export function QuadViewport({
       lastLps: null,
       lastSlice: null,
       lastPlane: null,
+      lastObliqueKey: null,
     };
     void applyToolAt(nx, ny, true, sx, sy);
   };
@@ -257,6 +324,7 @@ export function QuadViewport({
     draggingRef.current.lastLps = null;
     draggingRef.current.lastSlice = null;
     draggingRef.current.lastPlane = null;
+    draggingRef.current.lastObliqueKey = null;
   };
 
   const handleWheel = (e: React.WheelEvent) => {
@@ -275,10 +343,23 @@ export function QuadViewport({
         distance: vs.camera_distance + delta * 18,
       });
     } else if (nx < 0.5 && ny < 0.5) {
-      onCommand({
-        type: "set_crosshair",
-        ijk: [ci, cj, Math.min(nzDim - 1, Math.max(0, ck + delta))],
-      });
+      const vs = session.view_state;
+      if (vs.oblique_enabled) {
+        const minSp = Math.min(...session.volume.spacing_mm);
+        onCommand({
+          type: "set_oblique_plane",
+          enabled: true,
+          tilt_x_deg: vs.oblique_tilt_x_deg,
+          tilt_y_deg: vs.oblique_tilt_y_deg,
+          spin_z_deg: vs.oblique_spin_z_deg,
+          offset_mm: Math.min(150, Math.max(-150, vs.oblique_offset_mm + delta * minSp)),
+        });
+      } else {
+        onCommand({
+          type: "set_crosshair",
+          ijk: [ci, cj, Math.min(nzDim - 1, Math.max(0, ck + delta))],
+        });
+      }
     } else if (nx >= 0.5 && ny < 0.5) {
       onCommand({
         type: "set_crosshair",
@@ -293,6 +374,10 @@ export function QuadViewport({
   };
 
   const ch = session?.view_state.crosshair_ijk ?? [0, 0, 0];
+  const vs = session?.view_state;
+  const tlLabel = vs?.oblique_enabled
+    ? `OBLIQUE TX=${Math.round(vs.oblique_tilt_x_deg)}° TY=${Math.round(vs.oblique_tilt_y_deg)}° OFF=${Math.round(vs.oblique_offset_mm)}mm`
+    : `AXIAL K=${ch[2]}`;
 
   return (
     <div ref={wrapRef} className="viewport-wrap" onContextMenu={(e) => e.preventDefault()}>
@@ -312,7 +397,7 @@ export function QuadViewport({
         onWheel={handleWheel}
       />
 
-      <div className="vp-badge vp-tl">AXIAL K={ch[2]}</div>
+      <div className="vp-badge vp-tl">{tlLabel}</div>
       <div className="vp-badge vp-tr">CORONAL J={ch[1]}</div>
       <div className="vp-badge vp-bl">SAGITTAL I={ch[0]}</div>
       <div className="vp-badge vp-br">3D SURFACE NETS</div>
@@ -369,7 +454,7 @@ export function QuadViewport({
       {tool === "contour_draw" && (
         <div className="contour-hint">
           <span>
-            Click Axial slice to place contour points ({draftPointsLps.length} pts)
+            Click {vs?.oblique_enabled ? "Oblique" : "Axial"} slice to place contour points ({draftPointsLps.length} pts)
           </span>
           {draftPointsLps.length >= 3 && (
             <button className="btn btn-active" onClick={commitDraftContour}>
@@ -382,6 +467,7 @@ export function QuadViewport({
               onClick={() => {
                 setDraftPointsLps([]);
                 setDraftScreenPts([]);
+                setDraftObliqueFrame(null);
               }}
             >
               Clear

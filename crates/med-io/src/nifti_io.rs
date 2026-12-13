@@ -146,14 +146,21 @@ pub fn write_nifti_gz_bytes(volume: &ImageVolume) -> Result<Vec<u8>> {
         .map_err(|e| MedError::Io(format!("gzip finish failed: {e}")))
 }
 
-/// Writes a `VoxelMask` as a binary 0/1 `.nii.gz` segmentation volume.
+/// Writes a `VoxelMask` as a binary 0/1 `.nii.gz` segmentation volume aligned to `geom`.
 pub fn write_nifti_mask_gz_bytes(mask: &VoxelMask, geom: &VolumeGeometry) -> Result<Vec<u8>> {
+    let aligned;
+    let src = if mask.geometry != *geom {
+        aligned = mask.resample_to(geom)?;
+        &aligned
+    } else {
+        mask
+    };
     let [nx, ny, nz] = geom.dims;
     let mut voxels = Vec::with_capacity(nx * ny * nz);
     for k in 0..nz {
         for j in 0..ny {
             for i in 0..nx {
-                voxels.push(if mask.get(i, j, k) { 1.0 } else { 0.0 });
+                voxels.push(if src.get(i, j, k) { 1.0 } else { 0.0 });
             }
         }
     }
@@ -165,7 +172,7 @@ pub fn write_nifti_mask_gz_bytes(mask: &VoxelMask, geom: &VolumeGeometry) -> Res
 pub fn read_nifti_mask_bytes(raw: &[u8]) -> Result<(VoxelMask, VolumeGeometry)> {
     let vol = read_nifti_bytes(raw)?;
     let [nx, ny, nz] = vol.geometry.dims;
-    let mut mask = VoxelMask::new_empty(vol.geometry.dims)?;
+    let mut mask = VoxelMask::new_empty(vol.geometry.clone())?;
     for k in 0..nz {
         for j in 0..ny {
             for i in 0..nx {

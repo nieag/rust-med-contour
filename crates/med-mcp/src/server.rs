@@ -310,6 +310,7 @@ impl McpServer {
                     "axial" => ViewportTarget::Mpr(SlicePlane::Axial),
                     "coronal" => ViewportTarget::Mpr(SlicePlane::Coronal),
                     "sagittal" => ViewportTarget::Mpr(SlicePlane::Sagittal),
+                    "oblique" => ViewportTarget::Oblique,
                     "3d" => ViewportTarget::Mesh3D,
                     _ => ViewportTarget::Quad,
                 };
@@ -350,6 +351,60 @@ impl McpServer {
                         }
                     ]
                 }))
+            }
+            "set_oblique_plane" => {
+                let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let vs = &self.session.view_state;
+                let tilt_x_deg = args
+                    .get("tilt_x_deg")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(vs.oblique_tilt_x_deg);
+                let tilt_y_deg = args
+                    .get("tilt_y_deg")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(vs.oblique_tilt_y_deg);
+                let spin_z_deg = args
+                    .get("spin_z_deg")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(vs.oblique_spin_z_deg);
+                let offset_mm = args
+                    .get("offset_mm")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(vs.oblique_offset_mm);
+                let summary = self.session.dispatch(EditCommand::SetObliquePlane {
+                    enabled,
+                    tilt_x_deg,
+                    tilt_y_deg,
+                    spin_z_deg,
+                    offset_mm,
+                })?;
+                text_result(&summary)
+            }
+            "oblique_contour_brush" => {
+                let roi_id = parse_roi_id(args, "roi_id")?;
+                let center_lps: [f64; 3] = parse_field(args, "center_lps")?;
+                let prev_lps: Option<[f64; 3]> = args
+                    .get("prev_lps")
+                    .cloned()
+                    .filter(|v| !v.is_null())
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| MedError::Command(format!("invalid prev_lps: {e}")))?;
+                let radius_mm: f64 = parse_field(args, "radius_mm")?;
+                let erase = args.get("erase").and_then(Value::as_bool).unwrap_or(false);
+                let frame = self
+                    .session
+                    .view_state
+                    .active_oblique_frame(&self.session.volume.geometry);
+                let summary = self.session.dispatch(EditCommand::ObliqueContourBrush {
+                    roi_id,
+                    frame,
+                    center_lps,
+                    prev_lps,
+                    radius_mm,
+                    erase,
+                })?;
+                text_result(&summary)
             }
             "run_visual_qa" => {
                 let out_dir = args

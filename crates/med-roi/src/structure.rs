@@ -1,11 +1,14 @@
 use serde::{Deserialize, Serialize};
 
-use med_core::{MedError, Result, VolumeGeometry};
+use med_core::{MedError, PlaneFrame, Result, SlicePlane, VolumeGeometry};
 
-use crate::contour::ContourSet;
+use crate::contour::{
+    ContourBrushStroke, ContourPolygon, ContourSet, ObliqueBrushStroke, build_capsule_xy,
+    build_circle_xy,
+};
 use crate::convert::{
-    contour_to_mesh, contour_to_voxel, mesh_to_contour, mesh_to_voxel, voxel_to_contour,
-    voxel_to_mesh,
+    ObliqueSlabCsgInput, apply_oblique_slab_csg, contour_to_mesh, contour_to_voxel,
+    mesh_to_contour, mesh_to_voxel, voxel_to_contour, voxel_to_mesh,
 };
 use crate::mesh::TriangleMesh;
 use crate::types::{
@@ -39,7 +42,7 @@ impl RoiStructure {
         id: RoiId,
         metadata: RoiMetadata,
         authoritative: RepresentationKind,
-        dims: [usize; 3],
+        geom: &VolumeGeometry,
     ) -> Result<Self> {
         let mut s = Self {
             id,
@@ -55,7 +58,7 @@ impl RoiStructure {
             RepresentationKind::Voxel => {
                 s.voxel = Some(CachedRep {
                     generation: 1,
-                    data: VoxelMask::new_empty(dims)?,
+                    data: VoxelMask::new_empty(geom.clone())?,
                 });
             }
             RepresentationKind::Contour => {
@@ -154,7 +157,7 @@ impl RoiStructure {
                 .ok_or_else(|| MedError::ConversionFailed("missing voxel cache".into()));
         }
         let converted = match self.authoritative {
-            RepresentationKind::Voxel => VoxelMask::new_empty(geom.dims)?,
+            RepresentationKind::Voxel => VoxelMask::new_empty(geom.clone())?,
             RepresentationKind::Contour => {
                 let c = self
                     .contour
@@ -162,7 +165,12 @@ impl RoiStructure {
                     .map(|r| &r.data)
                     .cloned()
                     .unwrap_or_default();
-                contour_to_voxel(&c, geom)?
+                if c.basis.is_some() {
+                    let mesh = contour_to_mesh(&c, geom)?;
+                    mesh_to_voxel(&mesh, geom)?
+                } else {
+                    contour_to_voxel(&c, geom)?
+                }
             }
             RepresentationKind::Mesh => {
                 let m = self
@@ -244,7 +252,7 @@ impl RoiStructure {
             RepresentationKind::Mesh => TriangleMesh::default(),
             RepresentationKind::Voxel => {
                 let v = self.ensure_voxel(geom)?.clone();
-                voxel_to_mesh(&v, geom)?
+                voxel_to_mesh(&v)?
             }
             RepresentationKind::Contour => {
                 let c = self
@@ -339,6 +347,177 @@ impl RoiStructure {
         Ok(res)
     }
 
+    /// Returns `true` when this ROI is contour-authoritative on a non-axial oblique basis.
+    pub fn has_oblique_contour_basis(&self) -> bool {
+        self.authoritative == RepresentationKind::Contour
+            && self
+                .contour
+                .as_ref()
+                .is_some_and(|c| c.data.basis.is_some())
+    }
+
+    /// Applies a 2D contour brush/eraser stroke from an orthogonal plane (`Axial`, `Coronal`,
+    /// or `Sagittal`), staying axial-contour-native only when on an axial contour/voxel ROI
+    /// and bridging through `TriangleMesh` whenever cross-plane editing occurs.
+    pub fn apply_orthogonal_brush(
+        &mut self,
+        geom: &VolumeGeometry,
+        stroke: ContourBrushStroke,
+    ) -> Result<()> {
+        let stay_axial_contour = stroke.plane == SlicePlane::Axial
+            && (self.authoritative == RepresentationKind::Voxel
+                || (self.authoritative == RepresentationKind::Contour
+                    && !self.has_oblique_contour_basis()));
+        if stay_axial_contour {
+            return self.mutate_contour(geom, |contours| {
+                contours.brush_2d(geom, stroke);
+                Ok(())
+            });
+        }
+        let frame = PlaneFrame::from_orthogonal(geom, stroke.plane, stroke.slice_index);
+        self.apply_oblique_brush(
+            geom,
+            ObliqueBrushStroke {
+                frame,
+                center_lps: stroke.center_lps,
+                prev_lps: stroke.prev_lps,
+                radius_mm: stroke.radius_mm,
+                erase: stroke.erase,
+            },
+        )
+    }
+
+    /// Adds a closed polygon drawn on an axial CT slice, bridging through `TriangleMesh` if
+    /// the ROI already holds a 3D `Mesh` or an oblique `ContourSet`.
+    pub fn apply_orthogonal_polygon(
+        &mut self,
+        geom: &VolumeGeometry,
+        slice_index: i32,
+        points_lps: Vec<[f64; 3]>,
+    ) -> Result<()> {
+        if points_lps.len() < 3 {
+            return Ok(());
+        }
+        let stay_axial_contour = self.authoritative == RepresentationKind::Voxel
+            || (self.authoritative == RepresentationKind::Contour
+                && !self.has_oblique_contour_basis());
+        if stay_axial_contour {
+            return self.mutate_contour(geom, |contours| {
+                contours.add_polygon(slice_index, ContourPolygon::new(points_lps));
+                Ok(())
+            });
+        }
+        let idx = slice_index.max(0) as usize;
+        let frame = PlaneFrame::from_orthogonal(geom, SlicePlane::Axial, idx);
+        self.apply_oblique_polygon(geom, &frame, points_lps)
+    }
+
+    /// Applies a 2D brush/eraser stroke on an arbitrary `PlaneFrame`, keeping a parallel
+    /// `ContourSet` native and automatically bridging through `TriangleMesh` on axis change.
+    pub fn apply_oblique_brush(
+        &mut self,
+        geom: &VolumeGeometry,
+        stroke: ObliqueBrushStroke,
+    ) -> Result<()> {
+        if stroke.radius_mm <= 0.1 {
+            return Ok(());
+        }
+        if self.authoritative == RepresentationKind::Contour {
+            let _ = self.ensure_contour(geom)?;
+            let can_keep_contour = self.contour.as_ref().is_some_and(|c| {
+                c.data.slices.is_empty()
+                    || c.data.effective_basis(geom).is_parallel_to(&stroke.frame)
+            });
+            if can_keep_contour {
+                let mut contours = self
+                    .contour
+                    .take()
+                    .ok_or_else(|| MedError::ConversionFailed("contour cache missing".into()))?
+                    .data;
+                if contours.brush_on_plane_frame(geom, stroke) {
+                    self.generation += 1;
+                    self.contour = Some(CachedRep {
+                        generation: self.generation,
+                        data: contours,
+                    });
+                    self.voxel = None;
+                    self.mesh = None;
+                    return Ok(());
+                }
+            }
+        }
+
+        let c_uv = stroke.frame.lps_to_uv_mm(stroke.center_lps);
+        let clip_uv = match stroke.prev_lps {
+            Some(prev) => build_capsule_xy(stroke.frame.lps_to_uv_mm(prev), c_uv, stroke.radius_mm),
+            None => build_circle_xy(c_uv, stroke.radius_mm),
+        };
+        let half_t = (stroke.frame.slice_step_mm * 0.65).max(1.5);
+        self.mutate_mesh(geom, |mesh| {
+            *mesh = apply_oblique_slab_csg(
+                mesh,
+                &ObliqueSlabCsgInput {
+                    frame: &stroke.frame,
+                    clip_uv: &clip_uv,
+                    half_thickness_mm: half_t,
+                    erase: stroke.erase,
+                },
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Adds a closed polygon drawn on an arbitrary `PlaneFrame`, staying native `Contour` while
+    /// parallel and bridging through `TriangleMesh` if the plane axis was re-aligned.
+    pub fn apply_oblique_polygon(
+        &mut self,
+        geom: &VolumeGeometry,
+        frame: &PlaneFrame,
+        points_lps: Vec<[f64; 3]>,
+    ) -> Result<()> {
+        if points_lps.len() < 3 {
+            return Ok(());
+        }
+        if self.authoritative == RepresentationKind::Contour {
+            let _ = self.ensure_contour(geom)?;
+            let can_keep_contour = self.contour.as_ref().is_some_and(|c| {
+                c.data.slices.is_empty() || c.data.effective_basis(geom).is_parallel_to(frame)
+            });
+            if can_keep_contour {
+                let mut contours = self
+                    .contour
+                    .take()
+                    .ok_or_else(|| MedError::ConversionFailed("contour cache missing".into()))?
+                    .data;
+                if contours.add_polygon_on_plane_frame(geom, frame, points_lps.clone()) {
+                    self.generation += 1;
+                    self.contour = Some(CachedRep {
+                        generation: self.generation,
+                        data: contours,
+                    });
+                    self.voxel = None;
+                    self.mesh = None;
+                    return Ok(());
+                }
+            }
+        }
+
+        let clip_uv: Vec<[f64; 2]> = points_lps.iter().map(|&p| frame.lps_to_uv_mm(p)).collect();
+        let half_t = (frame.slice_step_mm * 0.65).max(1.5);
+        self.mutate_mesh(geom, |mesh| {
+            *mesh = apply_oblique_slab_csg(
+                mesh,
+                &ObliqueSlabCsgInput {
+                    frame,
+                    clip_uv: &clip_uv,
+                    half_thickness_mm: half_t,
+                    erase: false,
+                },
+            )?;
+            Ok(())
+        })
+    }
+
     /// Explicitly converts and promotes `target` as the authoritative backend.
     pub fn convert_authoritative(
         &mut self,
@@ -390,7 +569,7 @@ impl RoiStructure {
     /// without triggering expensive cross-backend conversions on interactive frames.
     pub fn metrics(&mut self, geom: &VolumeGeometry) -> Result<RoiMetrics> {
         let volume_cc = match self.authoritative {
-            RepresentationKind::Voxel => self.ensure_voxel(geom)?.volume_cc(geom),
+            RepresentationKind::Voxel => self.ensure_voxel(geom)?.volume_cc(),
             RepresentationKind::Contour => self.ensure_contour(geom)?.volume_cc(geom),
             RepresentationKind::Mesh => self.ensure_mesh(geom)?.signed_volume_cc().abs(),
         };

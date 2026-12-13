@@ -1,3 +1,4 @@
+use glam::{DQuat, DVec3, EulerRot};
 use serde::{Deserialize, Serialize};
 
 use crate::coord::VolumeGeometry;
@@ -126,6 +127,142 @@ impl SlicePlane {
     }
 }
 
+/// Arbitrary oriented 2D slice plane in DICOM Patient LPS coordinates (mm).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PlaneFrame {
+    pub origin_lps: [f64; 3],
+    pub u_axis: [f64; 3],
+    pub v_axis: [f64; 3],
+    pub normal: [f64; 3],
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub slice_step_mm: f64,
+}
+
+impl PlaneFrame {
+    /// Builds an oblique plane centered at `center_lps` with Euler tilts in degrees.
+    ///
+    /// `(0, 0, 0)` aligns with Axial (`u = +X`, `v = +Y`, `normal = +Z`).
+    pub fn from_euler_deg(
+        geom: &VolumeGeometry,
+        center_lps: [f64; 3],
+        tilt_x_deg: f64,
+        tilt_y_deg: f64,
+        spin_z_deg: f64,
+    ) -> Self {
+        let q = DQuat::from_euler(
+            EulerRot::YXZ,
+            tilt_y_deg.to_radians(),
+            tilt_x_deg.to_radians(),
+            spin_z_deg.to_radians(),
+        );
+        let u_axis = (q * DVec3::X).normalize();
+        let v_axis = (q * DVec3::Y).normalize();
+        let normal = u_axis.cross(v_axis).normalize();
+
+        let (bmin, bmax) = geom.bounding_box_lps();
+        let ext = [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]];
+        let span = ext[0].max(ext[1]).max(ext[2]).max(10.0) * 1.15;
+        let slice_step_mm = geom.spacing_mm[0]
+            .min(geom.spacing_mm[1])
+            .min(geom.spacing_mm[2])
+            .max(0.5);
+
+        Self {
+            origin_lps: center_lps,
+            u_axis: u_axis.to_array(),
+            v_axis: v_axis.to_array(),
+            normal: normal.to_array(),
+            width_mm: span,
+            height_mm: span,
+            slice_step_mm,
+        }
+    }
+
+    /// Builds an orthogonal `PlaneFrame` aligned to slice `slice_index` of `plane` in `geom`.
+    pub fn from_orthogonal(geom: &VolumeGeometry, plane: SlicePlane, slice_index: usize) -> Self {
+        let clamped_idx = slice_index.min(plane.slice_count(geom.dims).saturating_sub(1));
+        let center_ijk = plane.norm_uv_to_ijk_f64(geom.dims, clamped_idx, 0.5, 0.5);
+        let origin_lps = geom.ijk_to_lps(center_ijk);
+        let d0 = DVec3::from(geom.direction[0]).normalize();
+        let d1 = DVec3::from(geom.direction[1]).normalize();
+        let d2 = DVec3::from(geom.direction[2]).normalize();
+        let (u_axis, v_axis, normal, slice_step_mm) = match plane {
+            SlicePlane::Axial => (d0, d1, d2, geom.spacing_mm[2]),
+            SlicePlane::Coronal => (d0, -d2, d1, geom.spacing_mm[1]),
+            SlicePlane::Sagittal => (d1, -d2, d0, geom.spacing_mm[0]),
+        };
+        let (width_mm, height_mm) = plane.slice_physical_size_mm(geom);
+        Self {
+            origin_lps,
+            u_axis: u_axis.to_array(),
+            v_axis: v_axis.to_array(),
+            normal: normal.to_array(),
+            width_mm,
+            height_mm,
+            slice_step_mm: slice_step_mm.max(0.25),
+        }
+    }
+
+    /// Returns a copy translated along its unit normal by `delta_mm`.
+    pub fn offset_along_normal(mut self, delta_mm: f64) -> Self {
+        let o = DVec3::from(self.origin_lps) + DVec3::from(self.normal) * delta_mm;
+        self.origin_lps = o.to_array();
+        self
+    }
+
+    /// Maps normalized 2D viewport coordinates `(u_norm, v_norm)` in `[0, 1]` to 3D LPS mm.
+    #[inline]
+    pub fn norm_uv_to_lps(&self, u_norm: f64, v_norm: f64) -> [f64; 3] {
+        let o = DVec3::from(self.origin_lps);
+        let u = DVec3::from(self.u_axis) * ((u_norm - 0.5) * self.width_mm);
+        let v = DVec3::from(self.v_axis) * ((v_norm - 0.5) * self.height_mm);
+        (o + u + v).to_array()
+    }
+
+    /// Projects a 3D LPS point onto in-plane millimeter coordinates `(u_mm, v_mm)`.
+    #[inline]
+    pub fn lps_to_uv_mm(&self, lps: [f64; 3]) -> [f64; 2] {
+        let rel = DVec3::from(lps) - DVec3::from(self.origin_lps);
+        [
+            rel.dot(DVec3::from(self.u_axis)),
+            rel.dot(DVec3::from(self.v_axis)),
+        ]
+    }
+
+    /// Projects a 3D LPS point onto normalized viewport coordinates `(u_norm, v_norm)` in `[0, 1]`.
+    #[inline]
+    pub fn lps_to_norm_uv(&self, lps: [f64; 3]) -> (f64, f64) {
+        let [u_mm, v_mm] = self.lps_to_uv_mm(lps);
+        (
+            u_mm / self.width_mm.max(1e-6) + 0.5,
+            v_mm / self.height_mm.max(1e-6) + 0.5,
+        )
+    }
+
+    /// Signed perpendicular distance from this plane in millimeters.
+    #[inline]
+    pub fn signed_distance_mm(&self, lps: [f64; 3]) -> f64 {
+        let rel = DVec3::from(lps) - DVec3::from(self.origin_lps);
+        rel.dot(DVec3::from(self.normal))
+    }
+
+    /// True if `other_normal` is parallel or anti-parallel to this plane's normal.
+    #[inline]
+    pub fn is_parallel_to_normal(&self, other_normal: [f64; 3]) -> bool {
+        DVec3::from(self.normal)
+            .dot(DVec3::from(other_normal))
+            .abs()
+            >= 0.9995
+    }
+
+    /// True if this frame matches standard axis-aligned Axial orientation.
+    #[inline]
+    pub fn is_axis_aligned_axial(&self) -> bool {
+        self.normal[2].abs() >= 0.9999 && self.u_axis[0] >= 0.9999 && self.v_axis[1] >= 0.9999
+    }
+}
+
 /// CT/MR grayscale display window and level.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WindowLevel {
@@ -170,5 +307,30 @@ impl WindowLevel {
 impl Default for WindowLevel {
     fn default() -> Self {
         Self::SOFT_TISSUE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PlaneFrame;
+    use crate::coord::VolumeGeometry;
+
+    #[test]
+    fn plane_frame_orthonormal_and_roundtrip() {
+        let geom =
+            VolumeGeometry::axis_aligned([64, 64, 32], [-63.0, -63.0, -31.0], [2.0, 2.0, 2.0])
+                .expect("geom");
+        let frame = PlaneFrame::from_euler_deg(&geom, [4.0, -6.0, 2.0], 35.0, -20.0, 15.0)
+            .offset_along_normal(10.0);
+        let dot_uv = frame.u_axis[0] * frame.v_axis[0]
+            + frame.u_axis[1] * frame.v_axis[1]
+            + frame.u_axis[2] * frame.v_axis[2];
+        assert!(dot_uv.abs() < 1e-12);
+
+        let lps = frame.norm_uv_to_lps(0.32, 0.71);
+        assert!(frame.signed_distance_mm(lps).abs() < 1e-10);
+        let (un, vn) = frame.lps_to_norm_uv(lps);
+        assert!((un - 0.32).abs() < 1e-10);
+        assert!((vn - 0.71).abs() < 1e-10);
     }
 }

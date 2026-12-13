@@ -8,7 +8,7 @@ fn headless_wgpu_renders_non_empty_quad_png() {
     let geom = VolumeGeometry::axis_aligned([32, 32, 16], [-31.0, -31.0, -15.0], [2.0, 2.0, 2.0])
         .expect("geom");
     let mut vol = ImageVolume::filled(geom.clone(), -1000.0, "CT", "GPU Test").expect("vol");
-    let mut mask = VoxelMask::new_empty(geom.dims).expect("mask");
+    let mut mask = VoxelMask::new_empty(geom.clone()).expect("mask");
     for k in 4..12 {
         for j in 8..24 {
             for i in 8..24 {

@@ -52,10 +52,10 @@ fn generate_pelvis() -> Result<(ImageVolume, RoiSet)> {
     let geom = VolumeGeometry::axis_aligned(dims, origin, spacing)?;
     let mut vol = ImageVolume::filled(geom.clone(), -1000.0, "CT", "Synthetic Pelvis Phantom")?;
 
-    let mut prostate_mask = VoxelMask::new_empty(dims)?;
-    let mut bladder_mask = VoxelMask::new_empty(dims)?;
-    let mut rectum_mask = VoxelMask::new_empty(dims)?;
-    let mut bone_mask = VoxelMask::new_empty(dims)?;
+    let mut prostate_mask = VoxelMask::new_empty(geom.clone())?;
+    let mut bladder_mask = VoxelMask::new_empty(geom.clone())?;
+    let mut rectum_mask = VoxelMask::new_empty(geom.clone())?;
+    let mut bone_mask = VoxelMask::new_empty(geom.clone())?;
 
     for k in 0..dims[2] {
         for j in 0..dims[1] {
@@ -124,7 +124,7 @@ fn generate_pelvis() -> Result<(ImageVolume, RoiSet)> {
         RoiMetadata::new("Bladder_OAR", [245, 196, 54, 255], RtRoiType::Oar),
         bladder_mask,
     );
-    let mut rectum_mesh = voxel_to_mesh(&rectum_mask, &geom)?;
+    let mut rectum_mesh = voxel_to_mesh(&rectum_mask)?;
     rectum_mesh.taubin_smooth(2, 0.5, -0.53);
     rois.add_mesh(
         RoiMetadata::new("Rectum_OAR", [48, 208, 200, 255], RtRoiType::Oar),
@@ -149,9 +149,9 @@ fn generate_thorax() -> Result<(ImageVolume, RoiSet)> {
     let geom = VolumeGeometry::axis_aligned(dims, origin, spacing)?;
     let mut vol = ImageVolume::filled(geom.clone(), -1000.0, "CT", "Synthetic Thorax Phantom")?;
 
-    let mut tumor_mask = VoxelMask::new_empty(dims)?;
-    let mut lung_mask = VoxelMask::new_empty(dims)?;
-    let mut heart_mask = VoxelMask::new_empty(dims)?;
+    let mut tumor_mask = VoxelMask::new_empty(geom.clone())?;
+    let mut lung_mask = VoxelMask::new_empty(geom.clone())?;
+    let mut heart_mask = VoxelMask::new_empty(geom.clone())?;
 
     for k in 0..dims[2] {
         for j in 0..dims[1] {
@@ -208,7 +208,7 @@ fn generate_thorax() -> Result<(ImageVolume, RoiSet)> {
         RoiMetadata::new("Lung_GTV", [245, 76, 76, 255], RtRoiType::Gtv),
         tumor_contours,
     );
-    let mut heart_mesh = voxel_to_mesh(&heart_mask, &geom)?;
+    let mut heart_mesh = voxel_to_mesh(&heart_mask)?;
     heart_mesh.taubin_smooth(2, 0.5, -0.53);
     rois.add_mesh(
         RoiMetadata::new("Heart_OAR", [245, 196, 54, 255], RtRoiType::Oar),
@@ -232,8 +232,8 @@ fn generate_calibration() -> Result<(ImageVolume, RoiSet)> {
     ];
     let geom = VolumeGeometry::axis_aligned(dims, origin, spacing)?;
     let mut vol = ImageVolume::filled(geom.clone(), -1000.0, "CT", "Analytic Calibration Phantom")?;
-    let mut sphere_mask = VoxelMask::new_empty(dims)?;
-    let mut cyl_mask = VoxelMask::new_empty(dims)?;
+    let mut sphere_mask = VoxelMask::new_empty(geom.clone())?;
+    let mut cyl_mask = VoxelMask::new_empty(geom.clone())?;
 
     for k in 0..dims[2] {
         for j in 0..dims[1] {

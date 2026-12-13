@@ -2,16 +2,17 @@
   "version": 1,
   "features": {
     "mpr_navigation": {
-      "summary": "Synchronized Axial, Coronal, and Sagittal MPR slicing, Window/Level presets, and LPS/IJK crosshair picking.",
+      "summary": "Synchronized Axial, Coronal, Sagittal, and arbitrary oblique PlaneFrame MPR slicing with cut-plane indicators, Window/Level presets, and LPS/IJK picking.",
       "crates": ["med-core", "med-render", "med-app"],
-      "commands": ["set_crosshair", "set_window_level", "set_display_flags"],
-      "mcp_tools": ["get_session_state", "dispatch_command", "render_viewport"],
+      "commands": ["set_crosshair", "set_window_level", "set_display_flags", "set_oblique_plane"],
+      "mcp_tools": ["get_session_state", "dispatch_command", "render_viewport", "set_oblique_plane"],
       "ui_files": [
         "apps/web/src/features/TopBar.tsx",
         "apps/web/src/features/QuadViewport.tsx",
+        "apps/web/src/features/ToolPalette.tsx",
         "apps/web/src/framework/useViewportSurface.ts"
       ],
-      "qa_checks": ["pelvis_quad_non_blank"]
+      "qa_checks": ["pelvis_quad_non_blank", "oblique_plane_and_mesh_bridge", "oblique_cross_plane_stability"]
     },
     "multi_backend_roi_engine": {
       "summary": "Authoritative Voxel, Contour, and Mesh ROI structures with lazy conversion graph and generation-tracked caches.",
@@ -19,7 +20,7 @@
       "commands": ["create_roi", "delete_roi", "set_roi_visibility", "convert_roi_backend", "undo", "redo"],
       "mcp_tools": ["create_roi", "convert_roi_backend", "undo", "redo"],
       "ui_files": ["apps/web/src/features/RoiPanel.tsx", "apps/web/src/features/ToolPalette.tsx"],
-      "qa_checks": ["calibration_analytic_volume", "voxel_contour_voxel_dice", "mesh_contour_voxel_dice"]
+      "qa_checks": ["calibration_analytic_volume", "voxel_contour_voxel_dice", "mesh_contour_voxel_dice", "decoupled_smooth_slicing"]
     },
     "voxel_editing": {
       "summary": "Volumetric model prediction ingestion (threshold/mask), isotropic mm margin expansion/erosion, and boolean set ops displayed as contours + 3D mesh.",
@@ -30,12 +31,12 @@
       "qa_checks": ["multi_backend_workflow_and_undo"]
     },
     "contour_editing": {
-      "summary": "Contour-native 2D brush & eraser (i_overlay boolean union/difference), closed-planar LPS polygon drawing, smooth nudging, and 2D SDF slice interpolation.",
+      "summary": "Contour-native 2D brush & eraser (i_overlay boolean union/difference) across axial and arbitrary oblique stacks, closed-planar LPS polygon drawing, smooth nudging, and automatic mesh-bridge promotion on plane re-alignment.",
       "crates": ["med-roi", "med-app"],
-      "commands": ["contour_brush_2d", "add_contour_polygon", "nudge_contour", "interpolate_contours"],
-      "mcp_tools": ["contour_brush", "add_contour_polygon", "interpolate_contours"],
+      "commands": ["contour_brush_2d", "oblique_contour_brush", "add_contour_polygon", "oblique_add_polygon", "nudge_contour", "interpolate_contours"],
+      "mcp_tools": ["contour_brush", "oblique_contour_brush", "add_contour_polygon", "interpolate_contours"],
       "ui_files": ["apps/web/src/features/QuadViewport.tsx", "apps/web/src/features/ToolPalette.tsx"],
-      "qa_checks": ["multi_backend_workflow_and_undo"]
+      "qa_checks": ["multi_backend_workflow_and_undo", "oblique_plane_and_mesh_bridge", "oblique_cross_plane_stability"]
     },
     "mesh_editing": {
       "summary": "3D Surface Nets extraction, shrink-free Taubin smoothing, 2D-plane-driven 3D Deform tool with real-time orthogonal mesh slicing, and orbit 3D viewport.",
@@ -73,7 +74,10 @@
         "voxel_contour_voxel_dice",
         "mesh_contour_voxel_dice",
         "multi_backend_workflow_and_undo",
-        "nifti_rtstruct_roundtrip"
+        "nifti_rtstruct_roundtrip",
+        "decoupled_smooth_slicing",
+        "oblique_plane_and_mesh_bridge",
+        "oblique_cross_plane_stability"
       ]
     },
     "vault_cas_storage": {

@@ -1,10 +1,11 @@
-import type { EditCommand, RoiSummary, ToolMode } from "../shared";
+import type { EditCommand, RoiSummary, ToolMode, ViewState } from "../shared";
 
 interface ToolPaletteProps {
   tool: ToolMode;
   setTool: (t: ToolMode) => void;
   brushRadius: number;
   setBrushRadius: (r: number) => void;
+  viewState: ViewState | null;
   selectedRoi: RoiSummary | null;
   otherRois: RoiSummary[];
   onCommand: (cmd: EditCommand) => void;
@@ -25,10 +26,33 @@ export function ToolPalette({
   setTool,
   brushRadius,
   setBrushRadius,
+  viewState,
   selectedRoi,
   otherRois,
   onCommand,
 }: ToolPaletteProps) {
+  const sendOblique = (patch: Partial<{
+    enabled: boolean;
+    tiltX: number;
+    tiltY: number;
+    spinZ: number;
+    offsetMm: number;
+  }>) => {
+    const enabled = patch.enabled ?? viewState?.oblique_enabled ?? true;
+    const tilt_x_deg = patch.tiltX ?? viewState?.oblique_tilt_x_deg ?? 0;
+    const tilt_y_deg = patch.tiltY ?? viewState?.oblique_tilt_y_deg ?? 0;
+    const spin_z_deg = patch.spinZ ?? viewState?.oblique_spin_z_deg ?? 0;
+    const offset_mm = patch.offsetMm ?? viewState?.oblique_offset_mm ?? 0;
+    onCommand({
+      type: "set_oblique_plane",
+      enabled,
+      tilt_x_deg,
+      tilt_y_deg,
+      spin_z_deg,
+      offset_mm,
+    });
+  };
+
   return (
     <aside className="sidebar">
       <div>
@@ -61,6 +85,115 @@ export function ToolPalette({
           style={{ width: "100%" }}
         />
       </div>
+
+      {viewState && (
+        <div>
+          <h3 className="section-title">Slice Plane (Oblique)</h3>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div className="btn-row">
+              <button
+                className={`btn ${!viewState.oblique_enabled ? "btn-active" : ""}`}
+                onClick={() => sendOblique({ enabled: false })}
+              >
+                Axial
+              </button>
+              <button
+                className={`btn ${viewState.oblique_enabled ? "btn-active" : ""}`}
+                onClick={() =>
+                  sendOblique({
+                    enabled: true,
+                    tiltX: viewState.oblique_tilt_x_deg === 0 && viewState.oblique_tilt_y_deg === 0 ? 30 : viewState.oblique_tilt_x_deg,
+                  })
+                }
+              >
+                Oblique
+              </button>
+              <button
+                className="btn"
+                onClick={() =>
+                  sendOblique({ enabled: true, tiltX: 0, tiltY: 0, spinZ: 0, offsetMm: 0 })
+                }
+              >
+                Reset
+              </button>
+            </div>
+            <div className="btn-grid">
+              <button
+                className="btn"
+                onClick={() => sendOblique({ enabled: true, tiltX: 30, tiltY: 0 })}
+              >
+                Tilt +30°
+              </button>
+              <button
+                className="btn"
+                onClick={() => sendOblique({ enabled: true, tiltX: -35, tiltY: 25 })}
+              >
+                Tilt -35°/+25°
+              </button>
+              <button
+                className="btn"
+                onClick={() => sendOblique({ enabled: true, tiltX: 45, tiltY: 0 })}
+              >
+                Pitch +45°
+              </button>
+              <button
+                className="btn"
+                onClick={() => sendOblique({ enabled: true, tiltX: 0, tiltY: 45 })}
+              >
+                Roll +45°
+              </button>
+            </div>
+            <label style={{ fontSize: 10, color: "var(--muted)" }}>
+              Tilt X: {Math.round(viewState.oblique_tilt_x_deg)}°
+              <input
+                type="range"
+                min={-90}
+                max={90}
+                step={5}
+                value={viewState.oblique_tilt_x_deg}
+                onChange={(e) => sendOblique({ enabled: true, tiltX: Number(e.target.value) })}
+                style={{ width: "100%" }}
+              />
+            </label>
+            <label style={{ fontSize: 10, color: "var(--muted)" }}>
+              Tilt Y: {Math.round(viewState.oblique_tilt_y_deg)}°
+              <input
+                type="range"
+                min={-90}
+                max={90}
+                step={5}
+                value={viewState.oblique_tilt_y_deg}
+                onChange={(e) => sendOblique({ enabled: true, tiltY: Number(e.target.value) })}
+                style={{ width: "100%" }}
+              />
+            </label>
+            <label style={{ fontSize: 10, color: "var(--muted)" }}>
+              Spin Z: {Math.round(viewState.oblique_spin_z_deg)}°
+              <input
+                type="range"
+                min={-180}
+                max={180}
+                step={5}
+                value={viewState.oblique_spin_z_deg}
+                onChange={(e) => sendOblique({ enabled: true, spinZ: Number(e.target.value) })}
+                style={{ width: "100%" }}
+              />
+            </label>
+            <label style={{ fontSize: 10, color: "var(--muted)" }}>
+              Normal Offset: {Math.round(viewState.oblique_offset_mm)} mm
+              <input
+                type="range"
+                min={-80}
+                max={80}
+                step={1}
+                value={viewState.oblique_offset_mm}
+                onChange={(e) => sendOblique({ enabled: true, offsetMm: Number(e.target.value) })}
+                style={{ width: "100%" }}
+              />
+            </label>
+          </div>
+        </div>
+      )}
 
       {selectedRoi && (
         <>

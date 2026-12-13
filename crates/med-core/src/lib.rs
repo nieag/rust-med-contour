@@ -10,5 +10,5 @@ mod volume;
 
 pub use coord::{IjkPoint, LpsPoint, VolumeGeometry, VoxelIndex};
 pub use error::{MedError, Result};
-pub use plane::{SlicePlane, WindowLevel};
+pub use plane::{PlaneFrame, SlicePlane, WindowLevel};
 pub use volume::ImageVolume;

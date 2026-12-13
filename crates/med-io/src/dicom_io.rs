@@ -10,7 +10,9 @@ use dicom_object::{FileMetaTableBuilder, InMemDicomObject, from_reader};
 use glam::DVec3;
 
 use med_core::{ImageVolume, MedError, Result, VolumeGeometry};
-use med_roi::{ContourPolygon, ContourSet, RoiMetadata, RoiSet, RtRoiType};
+use med_roi::{
+    ContourPolygon, ContourSet, RepresentationKind, RoiMetadata, RoiSet, RtRoiType, mesh_to_contour,
+};
 
 const RT_STRUCTURE_SET_STORAGE_UID: &str = "1.2.840.10008.5.1.4.1.1.481.3";
 const CT_IMAGE_STORAGE_UID: &str = "1.2.840.10008.5.1.4.1.1.2";
@@ -27,7 +29,16 @@ pub fn write_rtstruct_bytes(volume: &ImageVolume, rois: &mut RoiSet) -> Result<V
         let roi_num = (idx + 1) as i32;
         let roi_num_str = roi_num.to_string();
         let meta = roi.metadata.clone();
-        let contours = roi.ensure_contour(&volume.geometry)?;
+        let is_oblique_contour = roi.authoritative == RepresentationKind::Contour
+            && roi.ensure_contour(&volume.geometry)?.basis.is_some();
+        let resliced;
+        let contours = if is_oblique_contour {
+            let mesh = roi.ensure_mesh(&volume.geometry)?.clone();
+            resliced = mesh_to_contour(&mesh, &volume.geometry)?;
+            &resliced
+        } else {
+            roi.ensure_contour(&volume.geometry)?
+        };
 
         ss_items.push(InMemDicomObject::from_element_iter([
             DataElement::new(tags::ROI_NUMBER, VR::IS, roi_num_str.as_str()),

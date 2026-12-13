@@ -225,11 +225,41 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "view": { "type": "string", "enum": ["quad", "axial", "coronal", "sagittal", "3d"] },
+                    "view": { "type": "string", "enum": ["quad", "axial", "coronal", "sagittal", "oblique", "3d"] },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
                     "out_path": { "type": "string" }
                 }
+            }
+        },
+        {
+            "name": "set_oblique_plane",
+            "description": "Configure the interactive generic oblique MPR slice plane orientation and offset in mm.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "boolean" },
+                    "tilt_x_deg": { "type": "number" },
+                    "tilt_y_deg": { "type": "number" },
+                    "spin_z_deg": { "type": "number" },
+                    "offset_mm": { "type": "number" }
+                },
+                "required": ["enabled"]
+            }
+        },
+        {
+            "name": "oblique_contour_brush",
+            "description": "Apply a 2D contour brush or eraser stroke on the active oblique slice plane (auto-bridging through Mesh on axis re-alignment).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "roi_id": { "type": "integer" },
+                    "center_lps": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "prev_lps": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "radius_mm": { "type": "number" },
+                    "erase": { "type": "boolean" }
+                },
+                "required": ["roi_id", "center_lps", "radius_mm"]
             }
         },
         {

@@ -46,10 +46,10 @@ impl RoiSet {
         &mut self,
         metadata: RoiMetadata,
         backend: RepresentationKind,
-        dims: [usize; 3],
+        geom: &VolumeGeometry,
     ) -> Result<RoiId> {
         let id = self.alloc_id();
-        let roi = RoiStructure::new_empty(id, metadata, backend, dims)?;
+        let roi = RoiStructure::new_empty(id, metadata, backend, geom)?;
         self.rois.push(roi);
         Ok(id)
     }

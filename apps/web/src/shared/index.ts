@@ -4,6 +4,7 @@ export type {
   EditCommand,
   PhantomKind,
   PickResult,
+  PlaneFrame,
   RepresentationKind,
   RoiMetrics,
   RoiSummary,

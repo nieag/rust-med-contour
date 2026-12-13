@@ -3,11 +3,13 @@ use std::collections::HashMap;
 use med_core::{Result, VolumeGeometry};
 
 use crate::contour::{ContourPolygon, ContourSet};
+use crate::convert::mesh_slice::mesh_to_contour;
+use crate::convert::voxel_mesh::voxel_to_mesh;
 use crate::voxel::VoxelMask;
 
 /// Rasterizes closed planar axial contours into a `VoxelMask` using scanline parity (even-odd) fill.
 pub fn contour_to_voxel(contours: &ContourSet, geom: &VolumeGeometry) -> Result<VoxelMask> {
-    let mut mask = VoxelMask::new_empty(geom.dims)?;
+    let mut mask = VoxelMask::new_empty(geom.clone())?;
     let [nx, ny, nz] = geom.dims;
 
     for (&slice_k, polys) in &contours.slices {
@@ -75,9 +77,13 @@ pub fn contour_to_voxel(contours: &ContourSet, geom: &VolumeGeometry) -> Result<
     Ok(mask)
 }
 
-/// Extracts axial closed planar contours from a `VoxelMask` via 2D Marching Squares.
+/// Extracts axial closed planar contours from a `VoxelMask` on `geom`.
 pub fn voxel_to_contour(mask: &VoxelMask, geom: &VolumeGeometry) -> Result<ContourSet> {
-    let [nx, ny, nz] = mask.dims;
+    if mask.geometry != *geom {
+        let mesh = voxel_to_mesh(mask)?;
+        return mesh_to_contour(&mesh, geom);
+    }
+    let [nx, ny, nz] = mask.dims();
     let pw = nx + 2;
     let ph = ny + 2;
     let mut field = vec![0.0_f64; pw * ph];
