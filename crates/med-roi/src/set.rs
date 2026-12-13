@@ -36,6 +36,13 @@ impl RoiSet {
         self.next_id
     }
 
+    /// Strips transient editing caches from every ROI in this set (used for undo snapshots).
+    pub fn strip_transient_caches(&mut self) {
+        for roi in &mut self.rois {
+            roi.strip_transient_caches();
+        }
+    }
+
     fn alloc_id(&mut self) -> RoiId {
         let id = RoiId(self.next_id);
         self.next_id += 1;

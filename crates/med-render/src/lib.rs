@@ -13,4 +13,6 @@ pub use context::GpuContext;
 pub use hud::{
     BadgeStyle, RgbaCanvas, compose_grid_rgba, encode_rgba_png, stamp_badge, stamp_text,
 };
-pub use renderer::{QuadPick, RenderSurfaceDesc, ViewState, ViewportRenderer, ViewportTarget};
+pub use renderer::{
+    QuadPick, RenderCacheStats, RenderSurfaceDesc, ViewState, ViewportRenderer, ViewportTarget,
+};

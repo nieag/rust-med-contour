@@ -55,6 +55,7 @@ pub struct SessionSummary {
 #[derive(Debug, Clone)]
 pub struct WorkspaceSession {
     pub volume: ImageVolume,
+    pub hu_range: (f32, f32),
     pub rois: RoiSet,
     pub view_state: ViewState,
     pub undo_stack: Vec<RoiSet>,
@@ -67,6 +68,7 @@ impl WorkspaceSession {
     /// Creates a new session initialized with a synthetic phantom.
     pub fn from_phantom(kind: PhantomKind) -> Result<Self> {
         let (volume, rois) = generate_phantom(kind)?;
+        let hu_range = volume.min_max_hu();
         let mut view_state = ViewState::for_volume(&volume);
         if kind == PhantomKind::Pelvis {
             view_state.crosshair_ijk = [64, 62, 30];
@@ -80,6 +82,7 @@ impl WorkspaceSession {
         }
         Ok(Self {
             volume,
+            hu_range,
             rois,
             view_state,
             undo_stack: Vec::new(),
@@ -91,9 +94,11 @@ impl WorkspaceSession {
 
     /// Creates a session from an explicit volume and optional ROI set.
     pub fn from_volume(volume: ImageVolume, rois: RoiSet) -> Self {
+        let hu_range = volume.min_max_hu();
         let view_state = ViewState::for_volume(&volume);
         Self {
             volume,
+            hu_range,
             rois,
             view_state,
             undo_stack: Vec::new(),
@@ -107,7 +112,9 @@ impl WorkspaceSession {
         if self.undo_stack.len() >= MAX_UNDO_DEPTH {
             self.undo_stack.remove(0);
         }
-        self.undo_stack.push(self.rois.clone());
+        let mut snap = self.rois.clone();
+        snap.strip_transient_caches();
+        self.undo_stack.push(snap);
         self.redo_stack.clear();
     }
 
@@ -390,7 +397,9 @@ impl WorkspaceSession {
                     .undo_stack
                     .pop()
                     .ok_or_else(|| MedError::Command("nothing to undo".into()))?;
-                self.redo_stack.push(self.rois.clone());
+                let mut snap = self.rois.clone();
+                snap.strip_transient_caches();
+                self.redo_stack.push(snap);
                 self.rois = prev;
             }
             EditCommand::Redo => {
@@ -398,7 +407,9 @@ impl WorkspaceSession {
                     .redo_stack
                     .pop()
                     .ok_or_else(|| MedError::Command("nothing to redo".into()))?;
-                self.undo_stack.push(self.rois.clone());
+                let mut snap = self.rois.clone();
+                snap.strip_transient_caches();
+                self.undo_stack.push(snap);
                 self.rois = next;
             }
         }
@@ -431,7 +442,7 @@ impl WorkspaceSession {
                 dims: self.volume.geometry.dims,
                 spacing_mm: self.volume.geometry.spacing_mm,
                 origin_lps: self.volume.geometry.origin_lps,
-                hu_range: self.volume.min_max_hu(),
+                hu_range: self.hu_range,
             },
             view_state: self.view_state.clone(),
             rois: roi_summaries,

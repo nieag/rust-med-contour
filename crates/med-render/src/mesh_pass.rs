@@ -1,9 +1,12 @@
+use std::collections::HashMap;
+
 use glam::Vec3;
 use wgpu::util::DeviceExt;
 
 use med_core::{Result, VolumeGeometry};
 use med_roi::RoiSet;
 
+use crate::context::GpuContext;
 use crate::renderer::ViewState;
 
 pub struct MeshFrame<'a> {
@@ -13,10 +16,21 @@ pub struct MeshFrame<'a> {
 }
 
 #[derive(Debug)]
+struct CachedMeshGpu {
+    generation: u64,
+    color: [u8; 4],
+    buffers: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
+}
+
+#[derive(Debug)]
 pub struct MeshPass {
     mesh_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
-    bgl: wgpu::BindGroupLayout,
+    uniform_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    roi_buffers: HashMap<u32, CachedMeshGpu>,
+    pub gpu_hits: usize,
+    pub gpu_misses: usize,
 }
 
 impl MeshPass {
@@ -136,16 +150,40 @@ impl MeshPass {
             cache: None,
         });
 
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mesh-ubuf"),
+            size: 96,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mesh-bg"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            }],
+        });
+
         Self {
             mesh_pipeline,
             line_pipeline,
-            bgl,
+            uniform_buf,
+            bind_group,
+            roi_buffers: HashMap::new(),
+            gpu_hits: 0,
+            gpu_misses: 0,
         }
     }
 
+    pub fn reset_stats(&mut self) {
+        self.gpu_hits = 0;
+        self.gpu_misses = 0;
+    }
+
     pub fn render_into(
-        &self,
-        device: &wgpu::Device,
+        &mut self,
+        ctx: &GpuContext,
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
@@ -157,6 +195,8 @@ impl MeshPass {
             return Ok(());
         }
 
+        let device = &ctx.device;
+        let queue = &ctx.queue;
         let geom = frame.geom;
         let vs = frame.view_state;
         let center_arr = geom.center_lps();
@@ -187,47 +227,62 @@ impl MeshPass {
         uniforms[0..16].copy_from_slice(&mvp.to_cols_array());
         uniforms[16..20].copy_from_slice(&[light_dir.x, light_dir.y, light_dir.z, 0.0]);
         uniforms[20..24].copy_from_slice(&[eye.x, eye.y, eye.z, 1.0]);
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::cast_slice(&uniforms));
 
-        let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mesh-ubuf"),
-            contents: bytemuck::cast_slice(&uniforms),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mesh-bg"),
-            layout: &self.bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: ubuf.as_entire_binding(),
-            }],
-        });
-
-        let mut tri_verts: Vec<[f32; 10]> = Vec::new();
-        let mut tri_indices: Vec<u32> = Vec::new();
+        self.roi_buffers
+            .retain(|id, _| rois.rois.iter().any(|r| r.id.0 == *id));
 
         for roi in &mut rois.rois {
             if !roi.metadata.visible {
                 continue;
             }
-            let c = [
-                roi.metadata.color[0] as f32 / 255.0,
-                roi.metadata.color[1] as f32 / 255.0,
-                roi.metadata.color[2] as f32 / 255.0,
-                0.96,
-            ];
-            let mesh = roi.ensure_mesh(geom)?;
-            if mesh.is_empty() {
+            let cached = self.roi_buffers.get(&roi.id.0).is_some_and(|entry| {
+                entry.generation == roi.generation && entry.color == roi.metadata.color
+            });
+            if cached {
+                self.gpu_hits += 1;
                 continue;
             }
-            let base = tri_verts.len() as u32;
-            for (pos, norm) in mesh.positions.iter().zip(mesh.normals.iter()) {
-                tri_verts.push([
-                    pos[0], pos[1], pos[2], norm[0], norm[1], norm[2], c[0], c[1], c[2], c[3],
-                ]);
-            }
-            for &idx in &mesh.indices {
-                tri_indices.push(base + idx);
-            }
+            self.gpu_misses += 1;
+            let color = roi.metadata.color;
+            let c = [
+                color[0] as f32 / 255.0,
+                color[1] as f32 / 255.0,
+                color[2] as f32 / 255.0,
+                0.96,
+            ];
+            let generation = roi.generation;
+            let roi_id = roi.id.0;
+            let mesh = roi.ensure_mesh(geom)?;
+            let buffers = if mesh.is_empty() {
+                None
+            } else {
+                let mut tri_verts = Vec::with_capacity(mesh.positions.len());
+                for (pos, norm) in mesh.positions.iter().zip(mesh.normals.iter()) {
+                    tri_verts.push([
+                        pos[0], pos[1], pos[2], norm[0], norm[1], norm[2], c[0], c[1], c[2], c[3],
+                    ]);
+                }
+                let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("mesh-tri-vbuf"),
+                    contents: bytemuck::cast_slice(&tri_verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("mesh-tri-ibuf"),
+                    contents: bytemuck::cast_slice(&mesh.indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+                Some((vbuf, ibuf, mesh.indices.len() as u32))
+            };
+            self.roi_buffers.insert(
+                roi_id,
+                CachedMeshGpu {
+                    generation,
+                    color,
+                    buffers,
+                },
+            );
         }
 
         let line_verts = build_bbox_and_crosshair_lines(geom, vs.crosshair_ijk, vs.show_crosshair);
@@ -236,22 +291,6 @@ impl MeshPass {
             contents: bytemuck::cast_slice(&line_verts),
             usage: wgpu::BufferUsages::VERTEX,
         });
-
-        let tri_buffers = if !tri_indices.is_empty() {
-            let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("mesh-tri-vbuf"),
-                contents: bytemuck::cast_slice(&tri_verts),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-            let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("mesh-tri-ibuf"),
-                contents: bytemuck::cast_slice(&tri_indices),
-                usage: wgpu::BufferUsages::INDEX,
-            });
-            Some((vbuf, ibuf, tri_indices.len() as u32))
-        } else {
-            None
-        };
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("mesh-render-pass"),
@@ -277,17 +316,24 @@ impl MeshPass {
 
         pass.set_viewport(vp_x as f32, vp_y as f32, vp_w as f32, vp_h as f32, 0.0, 1.0);
         pass.set_scissor_rect(vp_x, vp_y, vp_w, vp_h);
-        pass.set_bind_group(0, &bg, &[]);
+        pass.set_bind_group(0, &self.bind_group, &[]);
 
         pass.set_pipeline(&self.line_pipeline);
         pass.set_vertex_buffer(0, line_vbuf.slice(..));
         pass.draw(0..line_verts.len() as u32, 0..1);
 
-        if let Some((ref vbuf, ref ibuf, count)) = tri_buffers {
-            pass.set_pipeline(&self.mesh_pipeline);
-            pass.set_vertex_buffer(0, vbuf.slice(..));
-            pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..count, 0, 0..1);
+        pass.set_pipeline(&self.mesh_pipeline);
+        for roi in &rois.rois {
+            if !roi.metadata.visible {
+                continue;
+            }
+            if let Some(entry) = self.roi_buffers.get(&roi.id.0)
+                && let Some((ref vbuf, ref ibuf, count)) = entry.buffers
+            {
+                pass.set_vertex_buffer(0, vbuf.slice(..));
+                pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..count, 0, 0..1);
+            }
         }
 
         Ok(())

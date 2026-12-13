@@ -57,42 +57,8 @@ pub fn slice_mesh_on_plane(
     if mesh.is_empty() || slice_index >= plane.slice_count(geom.dims) {
         return Vec::new();
     }
-    let verts_ijk: Vec<[f64; 3]> = mesh
-        .positions
-        .iter()
-        .map(|&p| geom.lps_to_ijk([p[0] as f64, p[1] as f64, p[2] as f64]))
-        .collect();
-
-    let (fixed_axis, u_axis, v_axis) = match plane {
-        SlicePlane::Axial => (2, 0, 1),
-        SlicePlane::Coronal => (1, 0, 2),
-        SlicePlane::Sagittal => (0, 1, 2),
-    };
-    let plane_coord = slice_index as f64;
-    let loops = slice_verts_ijk_on_axis(
-        &verts_ijk,
-        &mesh.indices,
-        fixed_axis,
-        u_axis,
-        v_axis,
-        plane_coord,
-    );
-
-    loops
-        .into_iter()
-        .filter(|pts| pts.len() >= 3)
-        .map(|pts| {
-            pts.into_iter()
-                .map(|[u, v]| {
-                    let mut ijk = [0.0; 3];
-                    ijk[fixed_axis] = plane_coord;
-                    ijk[u_axis] = u;
-                    ijk[v_axis] = v;
-                    geom.ijk_to_lps(ijk)
-                })
-                .collect()
-        })
-        .collect()
+    let frame = PlaneFrame::from_orthogonal(geom, plane, slice_index);
+    slice_mesh_on_plane_frame(mesh, &frame)
 }
 
 fn slice_verts_ijk_on_axis(
@@ -177,14 +143,38 @@ pub fn slice_mesh_on_plane_frame(mesh: &TriangleMesh, frame: &PlaneFrame) -> Vec
     let v = DVec3::from(frame.v_axis);
     let n = DVec3::from(frame.normal);
 
+    let mut min_d = f64::INFINITY;
+    let mut max_d = f64::NEG_INFINITY;
+    let mut vert_dists = Vec::with_capacity(mesh.positions.len());
+    for p in &mesh.positions {
+        let mut d = (DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64) - o).dot(n);
+        if d.abs() < 1e-6 {
+            d += 1e-5;
+        }
+        min_d = min_d.min(d);
+        max_d = max_d.max(d);
+        vert_dists.push(d);
+    }
+    if min_d > 0.0 || max_d < 0.0 {
+        return Vec::new();
+    }
+
+    let n_verts = mesh.positions.len();
     let mut segments: Vec<([f64; 2], [f64; 2])> = Vec::new();
     for tri in mesh.indices.chunks_exact(3) {
         let i0 = tri[0] as usize;
         let i1 = tri[1] as usize;
         let i2 = tri[2] as usize;
-        if i0 >= mesh.positions.len() || i1 >= mesh.positions.len() || i2 >= mesh.positions.len() {
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
             continue;
         }
+        let d0 = vert_dists[i0];
+        let d1 = vert_dists[i1];
+        let d2 = vert_dists[i2];
+        if (d0 > 0.0 && d1 > 0.0 && d2 > 0.0) || (d0 < 0.0 && d1 < 0.0 && d2 < 0.0) {
+            continue;
+        }
+        let dists = [d0, d1, d2];
         let pts = [
             DVec3::new(
                 mesh.positions[i0][0] as f64,
@@ -202,23 +192,9 @@ pub fn slice_mesh_on_plane_frame(mesh: &TriangleMesh, frame: &PlaneFrame) -> Vec
                 mesh.positions[i2][2] as f64,
             ),
         ];
-        let mut dists = [
-            (pts[0] - o).dot(n),
-            (pts[1] - o).dot(n),
-            (pts[2] - o).dot(n),
-        ];
-        for d in &mut dists {
-            if d.abs() < 1e-6 {
-                *d += 1e-5;
-            }
-        }
-        let min_d = dists[0].min(dists[1]).min(dists[2]);
-        let max_d = dists[0].max(dists[1]).max(dists[2]);
-        if min_d > 0.0 || max_d < 0.0 {
-            continue;
-        }
 
-        let mut hits = Vec::with_capacity(2);
+        let mut hits = [[0.0_f64; 2]; 2];
+        let mut hit_count = 0usize;
         for (a_idx, b_idx) in [(0usize, 1usize), (1, 2), (2, 0)] {
             let da = dists[a_idx];
             let db = dists[b_idx];
@@ -226,10 +202,13 @@ pub fn slice_mesh_on_plane_frame(mesh: &TriangleMesh, frame: &PlaneFrame) -> Vec
                 let t = da / (da - db);
                 let hit = pts[a_idx] + (pts[b_idx] - pts[a_idx]) * t;
                 let rel = hit - o;
-                hits.push([rel.dot(u), rel.dot(v)]);
+                if hit_count < 2 {
+                    hits[hit_count] = [rel.dot(u), rel.dot(v)];
+                }
+                hit_count += 1;
             }
         }
-        if hits.len() != 2 {
+        if hit_count != 2 {
             continue;
         }
         let p0 = hits[0];
@@ -279,13 +258,16 @@ pub fn mesh_to_voxel(mesh: &TriangleMesh, geom: &VolumeGeometry) -> Result<Voxel
         .map(|&p| geom.lps_to_ijk([p[0] as f64, p[1] as f64, p[2] as f64]))
         .collect();
 
-    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); nx * ny];
+    let cell_count = nx * ny;
+    let mut counts = vec![0u32; cell_count];
     let tri_count = mesh.triangle_count();
+    let n_verts = verts_ijk.len();
+
     for t_idx in 0..tri_count {
         let i0 = mesh.indices[t_idx * 3] as usize;
         let i1 = mesh.indices[t_idx * 3 + 1] as usize;
         let i2 = mesh.indices[t_idx * 3 + 2] as usize;
-        if i0 >= verts_ijk.len() || i1 >= verts_ijk.len() || i2 >= verts_ijk.len() {
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
             continue;
         }
         let a = verts_ijk[i0];
@@ -297,16 +279,61 @@ pub fn mesh_to_voxel(mesh: &TriangleMesh, geom: &VolumeGeometry) -> Result<Voxel
         let min_j = a[1].min(b[1]).min(c[1]).floor() as isize;
         let max_j = a[1].max(b[1]).max(c[1]).ceil() as isize;
 
-        let i_lo = min_i.max(0) as usize;
+        let i_lo = min_i.max(0);
         let i_hi = max_i.min(nx as isize - 1);
-        let j_lo = min_j.max(0) as usize;
+        let j_lo = min_j.max(0);
         let j_hi = max_j.min(ny as isize - 1);
-        if i_hi < i_lo as isize || j_hi < j_lo as isize {
+        if i_hi < i_lo || j_hi < j_lo {
             continue;
         }
-        for j in j_lo..=(j_hi as usize) {
-            for i in i_lo..=(i_hi as usize) {
-                buckets[j * nx + i].push(t_idx);
+        for j in (j_lo as usize)..=(j_hi as usize) {
+            let row = j * nx;
+            for i in (i_lo as usize)..=(i_hi as usize) {
+                counts[row + i] += 1;
+            }
+        }
+    }
+
+    let mut offsets = Vec::with_capacity(cell_count + 1);
+    offsets.push(0usize);
+    let mut total_refs = 0usize;
+    for &c in &counts {
+        total_refs += c as usize;
+        offsets.push(total_refs);
+    }
+
+    let mut cursors = offsets[..cell_count].to_vec();
+    let mut tri_ids = vec![0u32; total_refs];
+    for t_idx in 0..tri_count {
+        let i0 = mesh.indices[t_idx * 3] as usize;
+        let i1 = mesh.indices[t_idx * 3 + 1] as usize;
+        let i2 = mesh.indices[t_idx * 3 + 2] as usize;
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
+            continue;
+        }
+        let a = verts_ijk[i0];
+        let b = verts_ijk[i1];
+        let c = verts_ijk[i2];
+
+        let min_i = a[0].min(b[0]).min(c[0]).floor() as isize;
+        let max_i = a[0].max(b[0]).max(c[0]).ceil() as isize;
+        let min_j = a[1].min(b[1]).min(c[1]).floor() as isize;
+        let max_j = a[1].max(b[1]).max(c[1]).ceil() as isize;
+
+        let i_lo = min_i.max(0);
+        let i_hi = max_i.min(nx as isize - 1);
+        let j_lo = min_j.max(0);
+        let j_hi = max_j.min(ny as isize - 1);
+        if i_hi < i_lo || j_hi < j_lo {
+            continue;
+        }
+        let t_u32 = t_idx as u32;
+        for j in (j_lo as usize)..=(j_hi as usize) {
+            let row = j * nx;
+            for i in (i_lo as usize)..=(i_hi as usize) {
+                let cell = row + i;
+                tri_ids[cursors[cell]] = t_u32;
+                cursors[cell] += 1;
             }
         }
     }
@@ -315,15 +342,19 @@ pub fn mesh_to_voxel(mesh: &TriangleMesh, geom: &VolumeGeometry) -> Result<Voxel
     let mut hits: Vec<(f64, i8)> = Vec::new();
     for j in 0..ny {
         for i in 0..nx {
-            let tris = &buckets[j * nx + i];
-            if tris.is_empty() {
+            let cell = j * nx + i;
+            let start = offsets[cell];
+            let end = offsets[cell + 1];
+            if start == end {
                 continue;
             }
+            let tris = &tri_ids[start..end];
             let rx = i as f64 + 1.37e-4;
             let ry = j as f64 + 2.71e-4;
             raw_hits.clear();
 
-            for &t_idx in tris {
+            for &t_u32 in tris {
+                let t_idx = t_u32 as usize;
                 let a = verts_ijk[mesh.indices[t_idx * 3] as usize];
                 let b = verts_ijk[mesh.indices[t_idx * 3 + 1] as usize];
                 let c = verts_ijk[mesh.indices[t_idx * 3 + 2] as usize];

@@ -1,14 +1,13 @@
-use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use med_core::{MedError, PlaneFrame, Result, SlicePlane, VolumeGeometry};
 
-use crate::contour::{
-    ContourBrushStroke, ContourPolygon, ContourSet, ObliqueBrushStroke, build_capsule_xy,
-    build_circle_xy,
-};
+use crate::contour::{ContourBrushStroke, ContourPolygon, ContourSet, ObliqueBrushStroke};
 use crate::convert::{
-    ObliqueSlabCsgInput, apply_oblique_slab_csg, contour_to_mesh, contour_to_voxel,
-    mesh_to_contour, mesh_to_voxel, voxel_to_contour, voxel_to_mesh,
+    ObliqueSlabCsgInput, SdfGridCache, SlabShape2D, apply_oblique_slab_csg_cached, contour_to_mesh,
+    contour_to_voxel, mesh_to_contour, mesh_to_voxel, voxel_to_contour, voxel_to_mesh,
 };
 use crate::mesh::TriangleMesh;
 use crate::types::{
@@ -16,10 +15,47 @@ use crate::types::{
 };
 use crate::voxel::VoxelMask;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Performance counters tracking incremental SDF cache reuse on an ROI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoiPerfStats {
+    pub sdf_cache_hits: usize,
+    pub sdf_cache_rebuilds: usize,
+}
+
+#[derive(Debug, Clone)]
 struct CachedRep<T> {
     generation: u64,
-    data: T,
+    data: Arc<T>,
+}
+
+impl<T: Serialize> Serialize for CachedRep<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a, U> {
+            generation: u64,
+            data: &'a U,
+        }
+        Wire {
+            generation: self.generation,
+            data: self.data.as_ref(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for CachedRep<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire<U> {
+            generation: u64,
+            data: U,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self {
+            generation: wire.generation,
+            data: Arc::new(wire.data),
+        })
+    }
 }
 
 /// Multi-backend ROI structure maintaining one authoritative representation (`Voxel`, `Contour`,
@@ -33,6 +69,14 @@ pub struct RoiStructure {
     voxel: Option<CachedRep<VoxelMask>>,
     contour: Option<CachedRep<ContourSet>>,
     mesh: Option<CachedRep<TriangleMesh>>,
+    #[serde(skip)]
+    sdf_cache: Option<CachedRep<SdfGridCache>>,
+    #[serde(skip)]
+    cached_metrics: Option<(u64, u8, RoiMetrics)>,
+    #[serde(skip)]
+    sdf_cache_hits: usize,
+    #[serde(skip)]
+    sdf_cache_rebuilds: usize,
     pub conversion_log: Vec<ConversionEvent>,
 }
 
@@ -52,25 +96,29 @@ impl RoiStructure {
             voxel: None,
             contour: None,
             mesh: None,
+            sdf_cache: None,
+            cached_metrics: None,
+            sdf_cache_hits: 0,
+            sdf_cache_rebuilds: 0,
             conversion_log: Vec::new(),
         };
         match authoritative {
             RepresentationKind::Voxel => {
                 s.voxel = Some(CachedRep {
                     generation: 1,
-                    data: VoxelMask::new_empty(geom.clone())?,
+                    data: Arc::new(VoxelMask::new_empty(geom.clone())?),
                 });
             }
             RepresentationKind::Contour => {
                 s.contour = Some(CachedRep {
                     generation: 1,
-                    data: ContourSet::new(),
+                    data: Arc::new(ContourSet::new()),
                 });
             }
             RepresentationKind::Mesh => {
                 s.mesh = Some(CachedRep {
                     generation: 1,
-                    data: TriangleMesh::default(),
+                    data: Arc::new(TriangleMesh::default()),
                 });
             }
         }
@@ -85,10 +133,14 @@ impl RoiStructure {
             generation: 1,
             voxel: Some(CachedRep {
                 generation: 1,
-                data: mask,
+                data: Arc::new(mask),
             }),
             contour: None,
             mesh: None,
+            sdf_cache: None,
+            cached_metrics: None,
+            sdf_cache_hits: 0,
+            sdf_cache_rebuilds: 0,
             conversion_log: Vec::new(),
         }
     }
@@ -102,9 +154,13 @@ impl RoiStructure {
             voxel: None,
             contour: Some(CachedRep {
                 generation: 1,
-                data: contours,
+                data: Arc::new(contours),
             }),
             mesh: None,
+            sdf_cache: None,
+            cached_metrics: None,
+            sdf_cache_hits: 0,
+            sdf_cache_rebuilds: 0,
             conversion_log: Vec::new(),
         }
     }
@@ -119,10 +175,27 @@ impl RoiStructure {
             contour: None,
             mesh: Some(CachedRep {
                 generation: 1,
-                data: mesh,
+                data: Arc::new(mesh),
             }),
+            sdf_cache: None,
+            cached_metrics: None,
+            sdf_cache_hits: 0,
+            sdf_cache_rebuilds: 0,
             conversion_log: Vec::new(),
         }
+    }
+
+    /// Returns SDF incremental cache statistics accumulated on this ROI.
+    pub fn perf_stats(&self) -> RoiPerfStats {
+        RoiPerfStats {
+            sdf_cache_hits: self.sdf_cache_hits,
+            sdf_cache_rebuilds: self.sdf_cache_rebuilds,
+        }
+    }
+
+    /// Drops transient editing caches so undo snapshots do not alias live buffers.
+    pub fn strip_transient_caches(&mut self) {
+        self.sdf_cache = None;
     }
 
     /// Returns freshness of each backend cache relative to `self.generation`.
@@ -153,7 +226,7 @@ impl RoiStructure {
             return self
                 .voxel
                 .as_ref()
-                .map(|r| &r.data)
+                .map(|r| r.data.as_ref())
                 .ok_or_else(|| MedError::ConversionFailed("missing voxel cache".into()));
         }
         let converted = match self.authoritative {
@@ -162,8 +235,7 @@ impl RoiStructure {
                 let c = self
                     .contour
                     .as_ref()
-                    .map(|r| &r.data)
-                    .cloned()
+                    .map(|r| Arc::clone(&r.data))
                     .unwrap_or_default();
                 if c.basis.is_some() {
                     let mesh = contour_to_mesh(&c, geom)?;
@@ -176,8 +248,7 @@ impl RoiStructure {
                 let m = self
                     .mesh
                     .as_ref()
-                    .map(|r| &r.data)
-                    .cloned()
+                    .map(|r| Arc::clone(&r.data))
                     .unwrap_or_default();
                 mesh_to_voxel(&m, geom)?
             }
@@ -191,9 +262,9 @@ impl RoiStructure {
         }
         let rep = self.voxel.insert(CachedRep {
             generation: self.generation,
-            data: converted,
+            data: Arc::new(converted),
         });
-        Ok(&rep.data)
+        Ok(rep.data.as_ref())
     }
 
     /// Ensures a fresh `ContourSet` is cached and returns a reference to it.
@@ -204,21 +275,25 @@ impl RoiStructure {
             return self
                 .contour
                 .as_ref()
-                .map(|r| &r.data)
+                .map(|r| r.data.as_ref())
                 .ok_or_else(|| MedError::ConversionFailed("missing contour cache".into()));
         }
         let converted = match self.authoritative {
             RepresentationKind::Contour => ContourSet::new(),
             RepresentationKind::Voxel => {
-                let v = self.ensure_voxel(geom)?.clone();
+                let _ = self.ensure_voxel(geom)?;
+                let v = self
+                    .voxel
+                    .as_ref()
+                    .map(|r| Arc::clone(&r.data))
+                    .ok_or_else(|| MedError::ConversionFailed("missing voxel cache".into()))?;
                 voxel_to_contour(&v, geom)?
             }
             RepresentationKind::Mesh => {
                 let m = self
                     .mesh
                     .as_ref()
-                    .map(|r| &r.data)
-                    .cloned()
+                    .map(|r| Arc::clone(&r.data))
                     .unwrap_or_default();
                 mesh_to_contour(&m, geom)?
             }
@@ -232,9 +307,9 @@ impl RoiStructure {
         }
         let rep = self.contour.insert(CachedRep {
             generation: self.generation,
-            data: converted,
+            data: Arc::new(converted),
         });
-        Ok(&rep.data)
+        Ok(rep.data.as_ref())
     }
 
     /// Ensures a fresh `TriangleMesh` is cached and returns a reference to it.
@@ -245,21 +320,25 @@ impl RoiStructure {
             return self
                 .mesh
                 .as_ref()
-                .map(|r| &r.data)
+                .map(|r| r.data.as_ref())
                 .ok_or_else(|| MedError::ConversionFailed("missing mesh cache".into()));
         }
         let converted = match self.authoritative {
             RepresentationKind::Mesh => TriangleMesh::default(),
             RepresentationKind::Voxel => {
-                let v = self.ensure_voxel(geom)?.clone();
+                let _ = self.ensure_voxel(geom)?;
+                let v = self
+                    .voxel
+                    .as_ref()
+                    .map(|r| Arc::clone(&r.data))
+                    .ok_or_else(|| MedError::ConversionFailed("missing voxel cache".into()))?;
                 voxel_to_mesh(&v)?
             }
             RepresentationKind::Contour => {
                 let c = self
                     .contour
                     .as_ref()
-                    .map(|r| &r.data)
-                    .cloned()
+                    .map(|r| Arc::clone(&r.data))
                     .unwrap_or_default();
                 contour_to_mesh(&c, geom)?
             }
@@ -273,9 +352,9 @@ impl RoiStructure {
         }
         let rep = self.mesh.insert(CachedRep {
             generation: self.generation,
-            data: converted,
+            data: Arc::new(converted),
         });
-        Ok(&rep.data)
+        Ok(rep.data.as_ref())
     }
 
     /// Mutates the voxel backend, promoting it to authoritative and invalidating other caches.
@@ -284,20 +363,19 @@ impl RoiStructure {
         F: FnOnce(&mut VoxelMask) -> Result<R>,
     {
         let _ = self.ensure_voxel(geom)?;
-        let mut mask = self
+        let mut rep = self
             .voxel
             .take()
-            .ok_or_else(|| MedError::ConversionFailed("voxel cache missing after ensure".into()))?
-            .data;
-        let res = f(&mut mask)?;
+            .ok_or_else(|| MedError::ConversionFailed("voxel cache missing after ensure".into()))?;
+        let res = f(Arc::make_mut(&mut rep.data))?;
         self.generation += 1;
         self.authoritative = RepresentationKind::Voxel;
-        self.voxel = Some(CachedRep {
-            generation: self.generation,
-            data: mask,
-        });
+        rep.generation = self.generation;
+        self.voxel = Some(rep);
         self.contour = None;
         self.mesh = None;
+        self.sdf_cache = None;
+        self.cached_metrics = None;
         Ok(res)
     }
 
@@ -307,20 +385,18 @@ impl RoiStructure {
         F: FnOnce(&mut ContourSet) -> Result<R>,
     {
         let _ = self.ensure_contour(geom)?;
-        let mut contours = self
-            .contour
-            .take()
-            .ok_or_else(|| MedError::ConversionFailed("contour cache missing after ensure".into()))?
-            .data;
-        let res = f(&mut contours)?;
+        let mut rep = self.contour.take().ok_or_else(|| {
+            MedError::ConversionFailed("contour cache missing after ensure".into())
+        })?;
+        let res = f(Arc::make_mut(&mut rep.data))?;
         self.generation += 1;
         self.authoritative = RepresentationKind::Contour;
-        self.contour = Some(CachedRep {
-            generation: self.generation,
-            data: contours,
-        });
+        rep.generation = self.generation;
+        self.contour = Some(rep);
         self.voxel = None;
         self.mesh = None;
+        self.sdf_cache = None;
+        self.cached_metrics = None;
         Ok(res)
     }
 
@@ -330,20 +406,19 @@ impl RoiStructure {
         F: FnOnce(&mut TriangleMesh) -> Result<R>,
     {
         let _ = self.ensure_mesh(geom)?;
-        let mut mesh = self
+        let mut rep = self
             .mesh
             .take()
-            .ok_or_else(|| MedError::ConversionFailed("mesh cache missing after ensure".into()))?
-            .data;
-        let res = f(&mut mesh)?;
+            .ok_or_else(|| MedError::ConversionFailed("mesh cache missing after ensure".into()))?;
+        let res = f(Arc::make_mut(&mut rep.data))?;
         self.generation += 1;
         self.authoritative = RepresentationKind::Mesh;
-        self.mesh = Some(CachedRep {
-            generation: self.generation,
-            data: mesh,
-        });
+        rep.generation = self.generation;
+        self.mesh = Some(rep);
         self.voxel = None;
         self.contour = None;
+        self.sdf_cache = None;
+        self.cached_metrics = None;
         Ok(res)
     }
 
@@ -429,42 +504,42 @@ impl RoiStructure {
                     || c.data.effective_basis(geom).is_parallel_to(&stroke.frame)
             });
             if can_keep_contour {
-                let mut contours = self
+                let mut rep = self
                     .contour
                     .take()
-                    .ok_or_else(|| MedError::ConversionFailed("contour cache missing".into()))?
-                    .data;
-                if contours.brush_on_plane_frame(geom, stroke) {
+                    .ok_or_else(|| MedError::ConversionFailed("contour cache missing".into()))?;
+                if Arc::make_mut(&mut rep.data).brush_on_plane_frame(geom, stroke) {
                     self.generation += 1;
-                    self.contour = Some(CachedRep {
-                        generation: self.generation,
-                        data: contours,
-                    });
+                    rep.generation = self.generation;
+                    self.contour = Some(rep);
                     self.voxel = None;
                     self.mesh = None;
+                    self.sdf_cache = None;
+                    self.cached_metrics = None;
                     return Ok(());
                 }
+                self.contour = Some(rep);
             }
         }
 
         let c_uv = stroke.frame.lps_to_uv_mm(stroke.center_lps);
-        let clip_uv = match stroke.prev_lps {
-            Some(prev) => build_capsule_xy(stroke.frame.lps_to_uv_mm(prev), c_uv, stroke.radius_mm),
-            None => build_circle_xy(c_uv, stroke.radius_mm),
-        };
+        let a_uv = stroke
+            .prev_lps
+            .map_or(c_uv, |prev| stroke.frame.lps_to_uv_mm(prev));
         let half_t = (stroke.frame.slice_step_mm * 0.65).max(1.5);
-        self.mutate_mesh(geom, |mesh| {
-            *mesh = apply_oblique_slab_csg(
-                mesh,
-                &ObliqueSlabCsgInput {
-                    frame: &stroke.frame,
-                    clip_uv: &clip_uv,
-                    half_thickness_mm: half_t,
-                    erase: stroke.erase,
+        self.apply_slab_csg(
+            geom,
+            &ObliqueSlabCsgInput {
+                frame: &stroke.frame,
+                shape: SlabShape2D::Capsule {
+                    a_uv,
+                    b_uv: c_uv,
+                    radius_mm: stroke.radius_mm,
                 },
-            )?;
-            Ok(())
-        })
+                half_thickness_mm: half_t,
+                erase: stroke.erase,
+            },
+        )
     }
 
     /// Adds a closed polygon drawn on an arbitrary `PlaneFrame`, staying native `Contour` while
@@ -484,38 +559,78 @@ impl RoiStructure {
                 c.data.slices.is_empty() || c.data.effective_basis(geom).is_parallel_to(frame)
             });
             if can_keep_contour {
-                let mut contours = self
+                let mut rep = self
                     .contour
                     .take()
-                    .ok_or_else(|| MedError::ConversionFailed("contour cache missing".into()))?
-                    .data;
-                if contours.add_polygon_on_plane_frame(geom, frame, points_lps.clone()) {
+                    .ok_or_else(|| MedError::ConversionFailed("contour cache missing".into()))?;
+                if Arc::make_mut(&mut rep.data).add_polygon_on_plane_frame(
+                    geom,
+                    frame,
+                    points_lps.clone(),
+                ) {
                     self.generation += 1;
-                    self.contour = Some(CachedRep {
-                        generation: self.generation,
-                        data: contours,
-                    });
+                    rep.generation = self.generation;
+                    self.contour = Some(rep);
                     self.voxel = None;
                     self.mesh = None;
+                    self.sdf_cache = None;
+                    self.cached_metrics = None;
                     return Ok(());
                 }
+                self.contour = Some(rep);
             }
         }
 
         let clip_uv: Vec<[f64; 2]> = points_lps.iter().map(|&p| frame.lps_to_uv_mm(p)).collect();
         let half_t = (frame.slice_step_mm * 0.65).max(1.5);
-        self.mutate_mesh(geom, |mesh| {
-            *mesh = apply_oblique_slab_csg(
-                mesh,
-                &ObliqueSlabCsgInput {
-                    frame,
-                    clip_uv: &clip_uv,
-                    half_thickness_mm: half_t,
-                    erase: false,
-                },
-            )?;
-            Ok(())
-        })
+        self.apply_slab_csg(
+            geom,
+            &ObliqueSlabCsgInput {
+                frame,
+                shape: SlabShape2D::Polygon(&clip_uv),
+                half_thickness_mm: half_t,
+                erase: false,
+            },
+        )
+    }
+
+    fn apply_slab_csg(
+        &mut self,
+        geom: &VolumeGeometry,
+        input: &ObliqueSlabCsgInput<'_>,
+    ) -> Result<()> {
+        let _ = self.ensure_mesh(geom)?;
+        let mesh_rep = self
+            .mesh
+            .as_ref()
+            .ok_or_else(|| MedError::ConversionFailed("mesh cache missing after ensure".into()))?;
+        let current_gen = self.generation;
+        let mut cache_opt = self
+            .sdf_cache
+            .take()
+            .filter(|c| c.generation == current_gen)
+            .map(|c| Arc::unwrap_or_clone(c.data));
+        let (next_mesh, hit) =
+            apply_oblique_slab_csg_cached(&mut cache_opt, &mesh_rep.data, input)?;
+        if hit {
+            self.sdf_cache_hits += 1;
+        } else {
+            self.sdf_cache_rebuilds += 1;
+        }
+        self.generation += 1;
+        self.authoritative = RepresentationKind::Mesh;
+        self.mesh = Some(CachedRep {
+            generation: self.generation,
+            data: Arc::new(next_mesh),
+        });
+        self.sdf_cache = cache_opt.map(|data| CachedRep {
+            generation: self.generation,
+            data: Arc::new(data),
+        });
+        self.voxel = None;
+        self.contour = None;
+        self.cached_metrics = None;
+        Ok(())
     }
 
     /// Explicitly converts and promotes `target` as the authoritative backend.
@@ -529,7 +644,12 @@ impl RoiStructure {
         }
         match target {
             RepresentationKind::Voxel => {
-                let data = self.ensure_voxel(geom)?.clone();
+                let _ = self.ensure_voxel(geom)?;
+                let data = self
+                    .voxel
+                    .as_ref()
+                    .map(|r| Arc::clone(&r.data))
+                    .ok_or_else(|| MedError::ConversionFailed("missing voxel cache".into()))?;
                 self.generation += 1;
                 self.authoritative = RepresentationKind::Voxel;
                 self.voxel = Some(CachedRep {
@@ -540,7 +660,12 @@ impl RoiStructure {
                 self.mesh = None;
             }
             RepresentationKind::Contour => {
-                let data = self.ensure_contour(geom)?.clone();
+                let _ = self.ensure_contour(geom)?;
+                let data = self
+                    .contour
+                    .as_ref()
+                    .map(|r| Arc::clone(&r.data))
+                    .ok_or_else(|| MedError::ConversionFailed("missing contour cache".into()))?;
                 self.generation += 1;
                 self.authoritative = RepresentationKind::Contour;
                 self.contour = Some(CachedRep {
@@ -551,7 +676,12 @@ impl RoiStructure {
                 self.mesh = None;
             }
             RepresentationKind::Mesh => {
-                let data = self.ensure_mesh(geom)?.clone();
+                let _ = self.ensure_mesh(geom)?;
+                let data = self
+                    .mesh
+                    .as_ref()
+                    .map(|r| Arc::clone(&r.data))
+                    .ok_or_else(|| MedError::ConversionFailed("missing mesh cache".into()))?;
                 self.generation += 1;
                 self.authoritative = RepresentationKind::Mesh;
                 self.mesh = Some(CachedRep {
@@ -562,12 +692,43 @@ impl RoiStructure {
                 self.contour = None;
             }
         }
+        self.sdf_cache = None;
+        self.cached_metrics = None;
         Ok(())
     }
 
     /// Computes quantitative metrics from the authoritative backend and any fresh caches
     /// without triggering expensive cross-backend conversions on interactive frames.
     pub fn metrics(&mut self, geom: &VolumeGeometry) -> Result<RoiMetrics> {
+        let mut flags = 0u8;
+        if self
+            .voxel
+            .as_ref()
+            .is_some_and(|c| c.generation == self.generation)
+        {
+            flags |= 1;
+        }
+        if self
+            .contour
+            .as_ref()
+            .is_some_and(|c| c.generation == self.generation)
+        {
+            flags |= 2;
+        }
+        if self
+            .mesh
+            .as_ref()
+            .is_some_and(|c| c.generation == self.generation)
+        {
+            flags |= 4;
+        }
+        if let Some((cached_gen, cached_flags, ref metrics)) = self.cached_metrics
+            && cached_gen == self.generation
+            && cached_flags == flags
+        {
+            return Ok(*metrics);
+        }
+
         let volume_cc = match self.authoritative {
             RepresentationKind::Voxel => self.ensure_voxel(geom)?.volume_cc(),
             RepresentationKind::Contour => self.ensure_contour(geom)?.volume_cc(geom),
@@ -590,13 +751,37 @@ impl RoiStructure {
             .map_or((0, 0.0), |c| {
                 (c.data.triangle_count(), c.data.surface_area_cm2())
             });
-        Ok(RoiMetrics {
+        let metrics = RoiMetrics {
             volume_cc,
             voxel_count,
             slice_count,
             contour_vertices,
             triangle_count,
             surface_area_cm2,
-        })
+        };
+        let mut final_flags = 0u8;
+        if self
+            .voxel
+            .as_ref()
+            .is_some_and(|c| c.generation == self.generation)
+        {
+            final_flags |= 1;
+        }
+        if self
+            .contour
+            .as_ref()
+            .is_some_and(|c| c.generation == self.generation)
+        {
+            final_flags |= 2;
+        }
+        if self
+            .mesh
+            .as_ref()
+            .is_some_and(|c| c.generation == self.generation)
+        {
+            final_flags |= 4;
+        }
+        self.cached_metrics = Some((self.generation, final_flags, metrics));
+        Ok(metrics)
     }
 }

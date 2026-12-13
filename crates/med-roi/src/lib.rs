@@ -15,12 +15,14 @@ pub use contour::{
     ContourBrushStroke, ContourPlaneBasis, ContourPolygon, ContourSet, ObliqueBrushStroke,
 };
 pub use convert::{
-    contour_to_mesh, contour_to_voxel, extract_loops_2d, mesh_to_contour, mesh_to_voxel,
-    slice_mesh_on_plane, slice_mesh_on_plane_frame, voxel_to_contour, voxel_to_mesh,
+    ObliqueSlabCsgInput, SdfGridCache, SlabShape2D, apply_oblique_slab_csg,
+    apply_oblique_slab_csg_cached, contour_to_mesh, contour_to_voxel, extract_loops_2d,
+    mesh_to_contour, mesh_to_voxel, slice_mesh_on_plane, slice_mesh_on_plane_frame,
+    voxel_to_contour, voxel_to_mesh,
 };
 pub use mesh::TriangleMesh;
 pub use set::RoiSet;
-pub use structure::RoiStructure;
+pub use structure::{RoiPerfStats, RoiStructure};
 pub use types::{
     BooleanOp, CacheStatus, ConversionEvent, RepresentationKind, RoiId, RoiMetadata, RoiMetrics,
     RtRoiType,

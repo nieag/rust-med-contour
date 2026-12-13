@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-use med_app::{EditCommand, WorkspaceSession, run_visual_qa};
+use med_app::{EditCommand, WorkspaceSession, run_perf_suite, run_visual_qa};
 use med_core::SlicePlane;
 use med_io::{PhantomKind, read_nifti_file};
 use med_mcp::run_stdio_server;
@@ -67,6 +67,11 @@ enum Commands {
         #[arg(long, default_value = "artifacts/qa")]
         out: PathBuf,
     },
+    /// Run deterministic latency benchmarks & cache invariants and emit perf_report.{json,html}.
+    Perf {
+        #[arg(long, default_value = "artifacts/perf")]
+        out: PathBuf,
+    },
     /// Render a phantom viewport directly to a PNG file via headless wgpu.
     Render {
         #[arg(long, value_enum, default_value_t = CliPhantom::Pelvis)]
@@ -123,6 +128,11 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Qa { out } => {
             let report = run_visual_qa(&out)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(report.all_passed)
+        }
+        Commands::Perf { out } => {
+            let report = run_perf_suite(&out)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(report.all_passed)
         }

@@ -132,6 +132,26 @@
         "apps/web/src/features/VaultPanel.tsx"
       ],
       "qa_checks": ["websocket_live_collab_presence_late_join_and_lock_notifications"]
+    },
+    "performance_budgets": {
+      "summary": "Incremental SDF grid & active-block Surface Nets caching, render slice/GPU buffer caching, rAF drag coalescing, and deterministic release-mode latency budgets in CI.",
+      "crates": ["med-roi", "med-render", "med-app", "med-cli"],
+      "commands": ["contour_brush_2d", "oblique_contour_brush", "deform_mesh", "set_crosshair"],
+      "mcp_tools": [],
+      "ui_files": ["apps/web/src/features/QuadViewport.tsx"],
+      "qa_checks": [
+        "axial_contour_brush_drag",
+        "oblique_brush_cold_promote",
+        "oblique_brush_warm_drag",
+        "mixed_plane_brush_drag",
+        "large_organ_oblique_drag",
+        "deform_mesh_3d_drag",
+        "crosshair_scroll_dispatch",
+        "mesh_slice_all_rois_3_planes",
+        "mixed_plane_sdf_cache_rebuilds",
+        "pelvic_bone_untouched_lobe_drift",
+        "render_cache_hit_rates"
+      ]
     }
   }
 }

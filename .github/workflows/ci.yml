@@ -81,6 +81,9 @@ jobs:
       - name: Run Vault Provenance & Sync QA suite
         run: cargo run --locked -p med-cli -- vault qa --out artifacts/vault_qa
 
+      - name: Run Performance Budgets & Cache Invariants suite (release)
+        run: cargo run --release --locked -p med-cli -- perf --out artifacts/perf
+
       - name: Upload QA artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -89,6 +92,7 @@ jobs:
           path: |
             artifacts/qa
             artifacts/vault_qa
+            artifacts/perf
           retention-days: 14
 
   web-wasm:

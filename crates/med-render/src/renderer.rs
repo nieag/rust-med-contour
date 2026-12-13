@@ -13,6 +13,17 @@ use crate::mpr_pass::{
     MprFrame, MprPass, ObliqueFrame, compute_aspect_scale, compute_aspect_scale_mm,
 };
 
+/// Cache hit/miss statistics across `MprPass` and `MeshPass`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenderCacheStats {
+    pub mpr_hu_hits: usize,
+    pub mpr_hu_misses: usize,
+    pub mpr_contour_hits: usize,
+    pub mpr_contour_misses: usize,
+    pub mesh_gpu_hits: usize,
+    pub mesh_gpu_misses: usize,
+}
+
 /// Interactive viewport camera, window/level, oblique plane, and overlay state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewState {
@@ -130,6 +141,24 @@ impl ViewportRenderer {
         Ok(Self::new(ctx, wgpu::TextureFormat::Rgba8Unorm))
     }
 
+    /// Returns accumulated cache hit/miss counters across MPR and 3D mesh passes.
+    pub fn cache_stats(&self) -> RenderCacheStats {
+        RenderCacheStats {
+            mpr_hu_hits: self.mpr_pass.hu_hits,
+            mpr_hu_misses: self.mpr_pass.hu_misses,
+            mpr_contour_hits: self.mpr_pass.contour_hits,
+            mpr_contour_misses: self.mpr_pass.contour_misses,
+            mesh_gpu_hits: self.mesh_pass.gpu_hits,
+            mesh_gpu_misses: self.mesh_pass.gpu_misses,
+        }
+    }
+
+    /// Resets renderer cache hit/miss counters to zero.
+    pub fn reset_cache_stats(&mut self) {
+        self.mpr_pass.reset_stats();
+        self.mesh_pass.reset_stats();
+    }
+
     fn ensure_depth_view(&mut self, width: u32, height: u32) -> wgpu::TextureView {
         let w = width.max(1);
         let h = height.max(1);
@@ -236,7 +265,7 @@ impl ViewportRenderer {
                     view_state,
                 };
                 self.mesh_pass.render_into(
-                    &self.ctx.device,
+                    &self.ctx,
                     &mut encoder,
                     target_view,
                     &depth_view,
@@ -307,7 +336,7 @@ impl ViewportRenderer {
                     view_state,
                 };
                 self.mesh_pass.render_into(
-                    &self.ctx.device,
+                    &self.ctx,
                     &mut encoder,
                     target_view,
                     &depth_view,

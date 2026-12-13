@@ -30,4 +30,7 @@ cargo run -p med-cli -- qa --out artifacts/qa
 echo "==> 8. Running Vault Provenance & Sync QA suite..."
 cargo run -p med-cli -- vault qa --out artifacts/vault_qa
 
+echo "==> 9. Running release-mode Performance Budgets & Cache Invariants..."
+cargo run --release -p med-cli -- perf --out artifacts/perf
+
 echo "==> ALL CHECKS PASSED!"

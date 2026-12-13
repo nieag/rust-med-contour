@@ -638,3 +638,117 @@ fn mesh_to_voxel_winding_parity_has_zero_column_holes_on_rotated_mesh() -> med_c
     assert!(d > 0.95, "rotated mesh_to_voxel Dice {d:.4} <= 0.95");
     Ok(())
 }
+
+#[test]
+fn sdf_cache_reused_across_mixed_planes_with_zero_drift() -> med_core::Result<()> {
+    let geom = sphere_geom()?;
+    let mut mask = VoxelMask::new_empty(geom.clone())?;
+    mask.paint_sphere_lps([-36.0, 0.0, 0.0], 11.0, true);
+    mask.paint_sphere_lps([36.0, 0.0, 0.0], 11.0, true);
+
+    let mut roi = RoiStructure::from_voxel(
+        RoiId(12),
+        RoiMetadata::new("MixedCacheBone", [168, 138, 255, 255], RtRoiType::Other),
+        mask,
+    );
+    let _ = roi.ensure_mesh(&geom)?;
+
+    let left_centroid = |r: &mut RoiStructure| -> med_core::Result<(usize, [f64; 3])> {
+        let m = r.ensure_mesh(&geom)?;
+        let mut sum = [0.0_f64; 3];
+        let mut count = 0usize;
+        for p in &m.positions {
+            if p[0] < -15.0 {
+                sum[0] += p[0] as f64;
+                sum[1] += p[1] as f64;
+                sum[2] += p[2] as f64;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            sum[0] /= count as f64;
+            sum[1] /= count as f64;
+            sum[2] /= count as f64;
+        }
+        Ok((count, sum))
+    };
+    let (cnt_before, c_before) = left_centroid(&mut roi)?;
+
+    let ob_frame = PlaneFrame::from_euler_deg(&geom, [36.0, 0.0, 0.0], 30.0, -15.0, 0.0);
+    let z32 = geom.ijk_to_lps([0.0, 0.0, 32.0])[2];
+    let x_right = 36.0;
+    let y32 = geom.ijk_to_lps([0.0, 32.0, 0.0])[1];
+
+    for step in 0..30 {
+        let offset = (step as f64 - 15.0) * 0.4;
+        match step % 4 {
+            0 => roi.apply_oblique_brush(
+                &geom,
+                ObliqueBrushStroke {
+                    frame: ob_frame,
+                    center_lps: [36.0 + offset, 0.0, 0.0],
+                    prev_lps: None,
+                    radius_mm: 7.0,
+                    erase: false,
+                },
+            )?,
+            1 => roi.apply_orthogonal_brush(
+                &geom,
+                ContourBrushStroke {
+                    plane: SlicePlane::Axial,
+                    slice_index: 32,
+                    center_lps: [36.0 + offset, 0.0, z32],
+                    prev_lps: None,
+                    radius_mm: 7.0,
+                    erase: false,
+                },
+            )?,
+            2 => roi.apply_orthogonal_brush(
+                &geom,
+                ContourBrushStroke {
+                    plane: SlicePlane::Sagittal,
+                    slice_index: 56,
+                    center_lps: [x_right, offset, 0.0],
+                    prev_lps: None,
+                    radius_mm: 7.0,
+                    erase: false,
+                },
+            )?,
+            _ => roi.apply_orthogonal_brush(
+                &geom,
+                ContourBrushStroke {
+                    plane: SlicePlane::Coronal,
+                    slice_index: 32,
+                    center_lps: [36.0 + offset, y32, 0.0],
+                    prev_lps: None,
+                    radius_mm: 7.0,
+                    erase: false,
+                },
+            )?,
+        }
+    }
+
+    let stats = roi.perf_stats();
+    assert_eq!(
+        stats.sdf_cache_rebuilds, 1,
+        "expected exactly 1 cold rebuild across mixed planes, got {}",
+        stats.sdf_cache_rebuilds
+    );
+    assert_eq!(
+        stats.sdf_cache_hits, 29,
+        "expected 29 warm SDF cache hits across 30 strokes, got {}",
+        stats.sdf_cache_hits
+    );
+
+    let (cnt_after, c_after) = left_centroid(&mut roi)?;
+    assert_eq!(cnt_before, cnt_after, "untouched lobe vertex count changed");
+    let drift_mm = ((c_after[0] - c_before[0]).powi(2)
+        + (c_after[1] - c_before[1]).powi(2)
+        + (c_after[2] - c_before[2]).powi(2))
+    .sqrt();
+    assert!(
+        drift_mm < 1e-4,
+        "untouched lobe drifted by {drift_mm:.6} mm"
+    );
+    Ok(())
+}

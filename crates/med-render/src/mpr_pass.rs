@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use glam::DVec3;
 use wgpu::util::DeviceExt;
 
@@ -35,15 +37,35 @@ struct ObliqueContourInput<'a> {
 }
 
 struct MprGpuUpload<'a> {
+    slot_idx: usize,
     vp_rect: [u32; 4],
     u_dim: usize,
     v_dim: usize,
-    hu_slice: &'a [f32],
-    overlay_rgba: &'a [u8],
+    hu_slice: Option<&'a [f32]>,
+    overlay_rgba: Option<&'a [u8]>,
     ch_uv: [f32; 2],
     scale: [f32; 2],
     view_state: &'a ViewState,
     contour_verts: &'a [[f32; 6]],
+}
+
+type ContourLoopList = Vec<Vec<[f64; 3]>>;
+type SlotContourCache = HashMap<(u32, u64, bool), ContourLoopList>;
+
+#[derive(Debug, Default)]
+struct MprSlotCache {
+    volume_fp: u64,
+    slice_key: u64,
+    tex_dims: (u32, u32),
+    hu_tex: Option<wgpu::Texture>,
+    hu_view: Option<wgpu::TextureView>,
+    overlay_tex: Option<wgpu::Texture>,
+    overlay_view: Option<wgpu::TextureView>,
+    overlay_zeroed: bool,
+    overlay_key: u64,
+    uniform_buf: Option<wgpu::Buffer>,
+    bind_group: Option<wgpu::BindGroup>,
+    contour_cache: SlotContourCache,
 }
 
 #[derive(Debug)]
@@ -52,6 +74,11 @@ pub struct MprPass {
     mpr_bgl: wgpu::BindGroupLayout,
     contour_pipeline: wgpu::RenderPipeline,
     overlay_sampler: wgpu::Sampler,
+    slots: [MprSlotCache; 4],
+    pub hu_hits: usize,
+    pub hu_misses: usize,
+    pub contour_hits: usize,
+    pub contour_misses: usize,
 }
 
 impl MprPass {
@@ -201,11 +228,23 @@ impl MprPass {
             mpr_bgl,
             contour_pipeline,
             overlay_sampler,
+            slots: Default::default(),
+            hu_hits: 0,
+            hu_misses: 0,
+            contour_hits: 0,
+            contour_misses: 0,
         }
     }
 
+    pub fn reset_stats(&mut self) {
+        self.hu_hits = 0;
+        self.hu_misses = 0;
+        self.contour_hits = 0;
+        self.contour_misses = 0;
+    }
+
     pub fn render_into(
-        &self,
+        &mut self,
         ctx: &GpuContext,
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
@@ -221,40 +260,49 @@ impl MprPass {
         let plane = frame.plane;
         let vs = frame.view_state;
         let slice_index = plane.slice_from_crosshair(&volume.geometry, vs.crosshair_ijk);
-        let (u_dim, v_dim, hu_slice) = volume.extract_slice(plane, slice_index)?;
+        let slot_idx = match plane {
+            SlicePlane::Axial => 0,
+            SlicePlane::Coronal => 1,
+            SlicePlane::Sagittal => 2,
+        };
+        let volume_fp = volume_fingerprint(volume);
+        let slice_key = orthogonal_slice_key(plane, slice_index);
+
+        let hu_cached = self.slots[slot_idx].volume_fp == volume_fp
+            && self.slots[slot_idx].slice_key == slice_key
+            && self.slots[slot_idx].hu_tex.is_some();
+
+        let (u_dim, v_dim, hu_slice_opt) = if hu_cached {
+            self.hu_hits += 1;
+            let (tw, th) = self.slots[slot_idx].tex_dims;
+            (tw as usize, th as usize, None)
+        } else {
+            self.hu_misses += 1;
+            let slot = &mut self.slots[slot_idx];
+            slot.volume_fp = volume_fp;
+            slot.slice_key = slice_key;
+            slot.overlay_key = 0;
+            slot.contour_cache.clear();
+            let (ud, vd, hu) = volume.extract_slice(plane, slice_index)?;
+            (ud, vd, Some(hu))
+        };
+
         let (scale_x, scale_y) = compute_aspect_scale(&volume.geometry, plane, vp_w, vp_h);
         let (ch_u, ch_v) = plane.crosshair_norm_uv(volume.geometry.dims, vs.crosshair_ijk);
 
-        let mut overlay_rgba = vec![0u8; u_dim * v_dim * 4];
-        if vs.show_voxel_fill {
-            for roi in &mut rois.rois {
-                if !roi.metadata.visible {
-                    continue;
-                }
-                let color = roi.metadata.color;
-                let alpha = roi.metadata.opacity.clamp(0.05, 0.90);
-                let mask = roi.ensure_voxel(&volume.geometry)?;
-                let (_, _, slice_mask) =
-                    mask.extract_slice_mask_on(&volume.geometry, plane, slice_index)?;
-                for (px_idx, &m) in slice_mask.iter().enumerate() {
-                    if m > 0 {
-                        let base = px_idx * 4;
-                        let dst_a = overlay_rgba[base + 3] as f32 / 255.0;
-                        let out_a = alpha + dst_a * (1.0 - alpha);
-                        if out_a > 1e-4 {
-                            for c in 0..3 {
-                                let src_c = color[c] as f32 / 255.0;
-                                let dst_c = overlay_rgba[base + c] as f32 / 255.0;
-                                let blended =
-                                    (src_c * alpha + dst_c * dst_a * (1.0 - alpha)) / out_a;
-                                overlay_rgba[base + c] = (blended * 255.0).round() as u8;
-                            }
-                            overlay_rgba[base + 3] = (out_a * 255.0).round() as u8;
-                        }
-                    }
-                }
-            }
-        }
+        let overlay_key = overlay_state_key(volume_fp, slice_key, rois);
+        let overlay_rgba_opt = resolve_slot_overlay(
+            &mut self.slots[slot_idx],
+            OverlayRequest {
+                volume,
+                rois,
+                u_dim,
+                v_dim,
+                show_voxel_fill: vs.show_voxel_fill,
+                overlay_key,
+            },
+            OverlaySliceTarget::Orthogonal(plane, slice_index),
+        )?;
 
         let oblique_cut = if vs.oblique_enabled && plane != SlicePlane::Axial {
             Some(vs.active_oblique_frame(&volume.geometry))
@@ -262,7 +310,7 @@ impl MprPass {
             None
         };
         let contour_verts = if vs.show_contours || oblique_cut.is_some() {
-            build_contour_quad_vertices(
+            let (c_verts, hits, misses) = build_contour_quad_vertices(
                 &ContourBuildInput {
                     geom: &volume.geometry,
                     plane,
@@ -273,7 +321,11 @@ impl MprPass {
                 },
                 rois,
                 vs.show_contours,
-            )?
+                &mut self.slots[slot_idx].contour_cache,
+            )?;
+            self.contour_hits += hits;
+            self.contour_misses += misses;
+            c_verts
         } else {
             Vec::new()
         };
@@ -283,11 +335,12 @@ impl MprPass {
             encoder,
             target_view,
             &MprGpuUpload {
+                slot_idx,
                 vp_rect: frame.vp_rect,
                 u_dim,
                 v_dim,
-                hu_slice: &hu_slice,
-                overlay_rgba: &overlay_rgba,
+                hu_slice: hu_slice_opt.as_deref(),
+                overlay_rgba: overlay_rgba_opt.as_deref(),
                 ch_uv: [ch_u, ch_v],
                 scale: [scale_x, scale_y],
                 view_state: vs,
@@ -297,7 +350,7 @@ impl MprPass {
     }
 
     pub fn render_oblique_into(
-        &self,
+        &mut self,
         ctx: &GpuContext,
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
@@ -310,9 +363,31 @@ impl MprPass {
             return Ok(());
         }
 
+        let slot_idx = 3;
         let vs = frame.view_state;
         let ob_frame = vs.active_oblique_frame(&volume.geometry);
-        let (u_dim, v_dim, hu_slice) = volume.extract_oblique_slice(&ob_frame, 192, 192)?;
+        let volume_fp = volume_fingerprint(volume);
+        let slice_key = oblique_frame_key(&ob_frame);
+
+        let hu_cached = self.slots[slot_idx].volume_fp == volume_fp
+            && self.slots[slot_idx].slice_key == slice_key
+            && self.slots[slot_idx].hu_tex.is_some();
+
+        let (u_dim, v_dim, hu_slice_opt) = if hu_cached {
+            self.hu_hits += 1;
+            let (tw, th) = self.slots[slot_idx].tex_dims;
+            (tw as usize, th as usize, None)
+        } else {
+            self.hu_misses += 1;
+            let slot = &mut self.slots[slot_idx];
+            slot.volume_fp = volume_fp;
+            slot.slice_key = slice_key;
+            slot.overlay_key = 0;
+            slot.contour_cache.clear();
+            let (ud, vd, hu) = volume.extract_oblique_slice(&ob_frame, 192, 192)?;
+            (ud, vd, Some(hu))
+        };
+
         let (scale_x, scale_y) =
             compute_aspect_scale_mm(ob_frame.width_mm, ob_frame.height_mm, vp_w, vp_h);
         let ch_lps = volume.geometry.ijk_to_lps([
@@ -322,44 +397,22 @@ impl MprPass {
         ]);
         let (ch_u_f64, ch_v_f64) = ob_frame.lps_to_norm_uv(ch_lps);
 
-        let mut overlay_rgba = vec![0u8; u_dim * v_dim * 4];
-        if vs.show_voxel_fill {
-            let max_u = (u_dim.saturating_sub(1)).max(1) as f64;
-            let max_v = (v_dim.saturating_sub(1)).max(1) as f64;
-            for roi in &mut rois.rois {
-                if !roi.metadata.visible {
-                    continue;
-                }
-                let color = roi.metadata.color;
-                let alpha = roi.metadata.opacity.clamp(0.05, 0.90);
-                let mask = roi.ensure_voxel(&volume.geometry)?;
-                for row in 0..v_dim {
-                    let vn = row as f64 / max_v;
-                    for col in 0..u_dim {
-                        let un = col as f64 / max_u;
-                        let lps = ob_frame.norm_uv_to_lps(un, vn);
-                        if mask.sample_trilinear_lps(lps) >= 0.5 {
-                            let base = (row * u_dim + col) * 4;
-                            let dst_a = overlay_rgba[base + 3] as f32 / 255.0;
-                            let out_a = alpha + dst_a * (1.0 - alpha);
-                            if out_a > 1e-4 {
-                                for c in 0..3 {
-                                    let src_c = color[c] as f32 / 255.0;
-                                    let dst_c = overlay_rgba[base + c] as f32 / 255.0;
-                                    let blended =
-                                        (src_c * alpha + dst_c * dst_a * (1.0 - alpha)) / out_a;
-                                    overlay_rgba[base + c] = (blended * 255.0).round() as u8;
-                                }
-                                overlay_rgba[base + 3] = (out_a * 255.0).round() as u8;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let overlay_key = overlay_state_key(volume_fp, slice_key, rois);
+        let overlay_rgba_opt = resolve_slot_overlay(
+            &mut self.slots[slot_idx],
+            OverlayRequest {
+                volume,
+                rois,
+                u_dim,
+                v_dim,
+                show_voxel_fill: vs.show_voxel_fill,
+                overlay_key,
+            },
+            OverlaySliceTarget::Oblique(&ob_frame),
+        )?;
 
         let contour_verts = if vs.show_contours {
-            build_oblique_contour_vertices(
+            let (c_verts, hits, misses) = build_oblique_contour_vertices(
                 &ObliqueContourInput {
                     geom: &volume.geometry,
                     frame: &ob_frame,
@@ -367,7 +420,11 @@ impl MprPass {
                     vp_size: [vp_w, vp_h],
                 },
                 rois,
-            )?
+                &mut self.slots[slot_idx].contour_cache,
+            )?;
+            self.contour_hits += hits;
+            self.contour_misses += misses;
+            c_verts
         } else {
             Vec::new()
         };
@@ -377,11 +434,12 @@ impl MprPass {
             encoder,
             target_view,
             &MprGpuUpload {
+                slot_idx,
                 vp_rect: frame.vp_rect,
                 u_dim,
                 v_dim,
-                hu_slice: &hu_slice,
-                overlay_rgba: &overlay_rgba,
+                hu_slice: hu_slice_opt.as_deref(),
+                overlay_rgba: overlay_rgba_opt.as_deref(),
                 ch_uv: [ch_u_f64 as f32, ch_v_f64 as f32],
                 scale: [scale_x, scale_y],
                 view_state: vs,
@@ -391,7 +449,7 @@ impl MprPass {
     }
 
     fn upload_and_draw(
-        &self,
+        &mut self,
         ctx: &GpuContext,
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
@@ -403,64 +461,118 @@ impl MprPass {
         let u_dim = up.u_dim;
         let v_dim = up.v_dim;
         let vs = up.view_state;
+        let slot = &mut self.slots[up.slot_idx];
+        let dims_u32 = (u_dim as u32, v_dim as u32);
+        let need_alloc = slot.tex_dims != dims_u32
+            || slot.hu_tex.is_none()
+            || slot.overlay_tex.is_none()
+            || slot.uniform_buf.is_none()
+            || slot.bind_group.is_none();
 
-        let hu_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("mpr-hu-tex"),
-            size: wgpu::Extent3d {
-                width: u_dim as u32,
-                height: v_dim as u32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            hu_tex.as_image_copy(),
-            bytemuck::cast_slice(up.hu_slice),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some((u_dim * 4) as u32),
-                rows_per_image: Some(v_dim as u32),
-            },
-            wgpu::Extent3d {
-                width: u_dim as u32,
-                height: v_dim as u32,
-                depth_or_array_layers: 1,
-            },
-        );
+        if need_alloc {
+            let hu_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("mpr-hu-tex"),
+                size: wgpu::Extent3d {
+                    width: dims_u32.0,
+                    height: dims_u32.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let overlay_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("mpr-overlay-tex"),
+                size: wgpu::Extent3d {
+                    width: dims_u32.0,
+                    height: dims_u32.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let hu_view = hu_tex.create_view(&Default::default());
+            let ov_view = overlay_tex.create_view(&Default::default());
+            let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mpr-uniform-buf"),
+                size: 48,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("mpr-bg"),
+                layout: &self.mpr_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&hu_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&ov_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.overlay_sampler),
+                    },
+                ],
+            });
+            slot.tex_dims = dims_u32;
+            slot.hu_tex = Some(hu_tex);
+            slot.hu_view = Some(hu_view);
+            slot.overlay_tex = Some(overlay_tex);
+            slot.overlay_view = Some(ov_view);
+            slot.uniform_buf = Some(uniform_buf);
+            slot.bind_group = Some(bind_group);
+            slot.overlay_zeroed = false;
+        }
 
-        let overlay_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("mpr-overlay-tex"),
-            size: wgpu::Extent3d {
-                width: u_dim as u32,
-                height: v_dim as u32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            overlay_tex.as_image_copy(),
-            up.overlay_rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some((u_dim * 4) as u32),
-                rows_per_image: Some(v_dim as u32),
-            },
-            wgpu::Extent3d {
-                width: u_dim as u32,
-                height: v_dim as u32,
-                depth_or_array_layers: 1,
-            },
-        );
+        if let (Some(hu_slice), Some(hu_tex)) = (up.hu_slice, slot.hu_tex.as_ref()) {
+            queue.write_texture(
+                hu_tex.as_image_copy(),
+                bytemuck::cast_slice(hu_slice),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((u_dim * 4) as u32),
+                    rows_per_image: Some(v_dim as u32),
+                },
+                wgpu::Extent3d {
+                    width: dims_u32.0,
+                    height: dims_u32.1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        if let (Some(overlay_rgba), Some(overlay_tex)) =
+            (up.overlay_rgba, slot.overlay_tex.as_ref())
+        {
+            queue.write_texture(
+                overlay_tex.as_image_copy(),
+                overlay_rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((u_dim * 4) as u32),
+                    rows_per_image: Some(v_dim as u32),
+                },
+                wgpu::Extent3d {
+                    width: dims_u32.0,
+                    height: dims_u32.1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
 
         let wl = vs.window_level;
         let uniforms: [f32; 12] = [
@@ -477,36 +589,9 @@ impl MprPass {
             0.0,
             0.0,
         ];
-        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mpr-uniform-buf"),
-            contents: bytemuck::cast_slice(&uniforms),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-
-        let hu_view = hu_tex.create_view(&Default::default());
-        let ov_view = overlay_tex.create_view(&Default::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mpr-bg"),
-            layout: &self.mpr_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&hu_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&ov_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&self.overlay_sampler),
-                },
-            ],
-        });
+        if let Some(ref uniform_buf) = slot.uniform_buf {
+            queue.write_buffer(uniform_buf, 0, bytemuck::cast_slice(&uniforms));
+        }
 
         let contour_vbuf = if !up.contour_verts.is_empty() {
             Some(
@@ -518,6 +603,10 @@ impl MprPass {
             )
         } else {
             None
+        };
+
+        let Some(ref bind_group) = slot.bind_group else {
+            return Ok(());
         };
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -538,7 +627,7 @@ impl MprPass {
         pass.set_viewport(vp_x as f32, vp_y as f32, vp_w as f32, vp_h as f32, 0.0, 1.0);
         pass.set_scissor_rect(vp_x, vp_y, vp_w, vp_h);
         pass.set_pipeline(&self.mpr_pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..3, 0..1);
 
         if let Some(ref vbuf) = contour_vbuf {
@@ -548,6 +637,185 @@ impl MprPass {
         }
 
         Ok(())
+    }
+}
+
+#[inline]
+fn fnv1a_extend(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001B3);
+    }
+    h
+}
+
+#[inline]
+fn fnv1a_u64(h: u64, val: u64) -> u64 {
+    fnv1a_extend(h, &val.to_le_bytes())
+}
+
+fn volume_fingerprint(volume: &ImageVolume) -> u64 {
+    let mut h = 0xcbf29ce484222325_u64;
+    let g = &volume.geometry;
+    for d in g.dims {
+        h = fnv1a_u64(h, d as u64);
+    }
+    for v in g.origin_lps {
+        h = fnv1a_u64(h, v.to_bits());
+    }
+    for v in g.spacing_mm {
+        h = fnv1a_u64(h, v.to_bits());
+    }
+    for row in g.direction {
+        for v in row {
+            h = fnv1a_u64(h, v.to_bits());
+        }
+    }
+    h = fnv1a_extend(h, volume.modality.as_bytes());
+    h = fnv1a_extend(h, volume.series_description.as_bytes());
+    let n = volume.voxels.len();
+    h = fnv1a_u64(h, n as u64);
+    if n > 0 {
+        let step = (n / 8).max(1);
+        for sample in (0..8).map(|k| volume.voxels[(k * step).min(n - 1)]) {
+            h = fnv1a_u64(h, sample.to_bits() as u64);
+        }
+    }
+    h
+}
+
+fn orthogonal_slice_key(plane: SlicePlane, slice_index: usize) -> u64 {
+    let tag = match plane {
+        SlicePlane::Axial => 1_u64,
+        SlicePlane::Coronal => 2_u64,
+        SlicePlane::Sagittal => 3_u64,
+    };
+    fnv1a_u64(fnv1a_u64(0xcbf29ce484222325_u64, tag), slice_index as u64)
+}
+
+fn oblique_frame_key(frame: &PlaneFrame) -> u64 {
+    let mut h = 0xcbf29ce484222325_u64;
+    for arr in [frame.origin_lps, frame.u_axis, frame.v_axis, frame.normal] {
+        for v in arr {
+            h = fnv1a_u64(h, v.to_bits());
+        }
+    }
+    h = fnv1a_u64(h, frame.width_mm.to_bits());
+    fnv1a_u64(h, frame.height_mm.to_bits())
+}
+
+fn overlay_state_key(volume_fp: u64, slice_key: u64, rois: &RoiSet) -> u64 {
+    let mut h = fnv1a_u64(volume_fp, slice_key);
+    for roi in &rois.rois {
+        h = fnv1a_u64(h, roi.id.0 as u64);
+        h = fnv1a_u64(h, roi.generation);
+        h = fnv1a_u64(h, u64::from(roi.metadata.visible));
+        h = fnv1a_extend(h, &roi.metadata.color);
+        h = fnv1a_u64(h, roi.metadata.opacity.to_bits() as u64);
+    }
+    h
+}
+
+enum OverlaySliceTarget<'a> {
+    Orthogonal(SlicePlane, usize),
+    Oblique(&'a PlaneFrame),
+}
+
+struct OverlayRequest<'a> {
+    volume: &'a ImageVolume,
+    rois: &'a mut RoiSet,
+    u_dim: usize,
+    v_dim: usize,
+    show_voxel_fill: bool,
+    overlay_key: u64,
+}
+
+fn resolve_slot_overlay(
+    slot: &mut MprSlotCache,
+    req: OverlayRequest<'_>,
+    target: OverlaySliceTarget<'_>,
+) -> Result<Option<Vec<u8>>> {
+    let dims_match =
+        slot.tex_dims == (req.u_dim as u32, req.v_dim as u32) && slot.overlay_tex.is_some();
+    if !req.show_voxel_fill {
+        if dims_match && slot.overlay_zeroed {
+            return Ok(None);
+        }
+        slot.overlay_zeroed = true;
+        slot.overlay_key = 0;
+        return Ok(Some(vec![0u8; req.u_dim * req.v_dim * 4]));
+    }
+
+    if dims_match && !slot.overlay_zeroed && slot.overlay_key == req.overlay_key {
+        return Ok(None);
+    }
+
+    let mut overlay_rgba = vec![0u8; req.u_dim * req.v_dim * 4];
+    match target {
+        OverlaySliceTarget::Orthogonal(plane, slice_index) => {
+            for roi in &mut req.rois.rois {
+                if !roi.metadata.visible {
+                    continue;
+                }
+                let color = roi.metadata.color;
+                let alpha = roi.metadata.opacity.clamp(0.05, 0.90);
+                let mask = roi.ensure_voxel(&req.volume.geometry)?;
+                let (_, _, slice_mask) =
+                    mask.extract_slice_mask_on(&req.volume.geometry, plane, slice_index)?;
+                for (px_idx, &m) in slice_mask.iter().enumerate() {
+                    if m > 0 {
+                        blend_overlay_px(&mut overlay_rgba, px_idx, color, alpha);
+                    }
+                }
+            }
+        }
+        OverlaySliceTarget::Oblique(ob_frame) => {
+            let max_u = (req.u_dim.saturating_sub(1)).max(1) as f64;
+            let max_v = (req.v_dim.saturating_sub(1)).max(1) as f64;
+            for roi in &mut req.rois.rois {
+                if !roi.metadata.visible {
+                    continue;
+                }
+                let color = roi.metadata.color;
+                let alpha = roi.metadata.opacity.clamp(0.05, 0.90);
+                let mask = roi.ensure_voxel(&req.volume.geometry)?;
+                for row in 0..req.v_dim {
+                    let vn = row as f64 / max_v;
+                    for col in 0..req.u_dim {
+                        let un = col as f64 / max_u;
+                        let lps = ob_frame.norm_uv_to_lps(un, vn);
+                        if mask.sample_trilinear_lps(lps) >= 0.5 {
+                            blend_overlay_px(
+                                &mut overlay_rgba,
+                                row * req.u_dim + col,
+                                color,
+                                alpha,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    slot.overlay_zeroed = false;
+    slot.overlay_key = req.overlay_key;
+    Ok(Some(overlay_rgba))
+}
+
+#[inline]
+fn blend_overlay_px(overlay_rgba: &mut [u8], px_idx: usize, color: [u8; 4], alpha: f32) {
+    let base = px_idx * 4;
+    let dst_a = overlay_rgba[base + 3] as f32 / 255.0;
+    let out_a = alpha + dst_a * (1.0 - alpha);
+    if out_a > 1e-4 {
+        for c in 0..3 {
+            let src_c = color[c] as f32 / 255.0;
+            let dst_c = overlay_rgba[base + c] as f32 / 255.0;
+            let blended = (src_c * alpha + dst_c * dst_a * (1.0 - alpha)) / out_a;
+            overlay_rgba[base + c] = (blended * 255.0).round() as u8;
+        }
+        overlay_rgba[base + 3] = (out_a * 255.0).round() as u8;
     }
 }
 
@@ -577,7 +845,8 @@ fn build_contour_quad_vertices(
     input: &ContourBuildInput<'_>,
     rois: &mut RoiSet,
     show_contours: bool,
-) -> Result<Vec<[f32; 6]>> {
+    contour_cache: &mut SlotContourCache,
+) -> Result<(Vec<[f32; 6]>, usize, usize)> {
     let geom = input.geom;
     let plane = input.plane;
     let slice_index = input.slice_index;
@@ -587,6 +856,8 @@ fn build_contour_quad_vertices(
     let half_px = 1.15_f32;
     let half_w = (vp_w.max(1) as f32) * 0.5;
     let half_h = (vp_h.max(1) as f32) * 0.5;
+    let mut hits = 0usize;
+    let mut misses = 0usize;
 
     let norm_to_ndc = |u_norm: f64, v_norm: f64| -> [f32; 2] {
         [
@@ -607,8 +878,13 @@ fn build_contour_quad_vertices(
                 0.95,
             ];
 
-            let native_axial =
-                if plane == SlicePlane::Axial && roi.authoritative == RepresentationKind::Contour {
+            let is_native =
+                plane == SlicePlane::Axial && roi.authoritative == RepresentationKind::Contour;
+            let cache_key = (roi.id.0, roi.generation, is_native);
+            if !contour_cache.contains_key(&cache_key) {
+                misses += 1;
+                contour_cache.retain(|&(id, _, _), _| id != roi.id.0);
+                let native_axial = if is_native {
                     let contours = roi.ensure_contour(geom)?;
                     if contours.basis.is_none() {
                         Some(
@@ -629,26 +905,31 @@ fn build_contour_quad_vertices(
                 } else {
                     None
                 };
+                let loops = match native_axial {
+                    Some(l) => l,
+                    None => {
+                        let mesh = roi.ensure_mesh(geom)?;
+                        slice_mesh_on_plane(mesh, geom, plane, slice_index)
+                    }
+                };
+                contour_cache.insert(cache_key, loops);
+            } else {
+                hits += 1;
+            }
 
-            let loops_lps = match native_axial {
-                Some(loops) => loops,
-                None => {
-                    let mesh = roi.ensure_mesh(geom)?;
-                    slice_mesh_on_plane(mesh, geom, plane, slice_index)
-                }
-            };
-
-            for poly_pts in loops_lps {
-                let pts: Vec<[f32; 2]> = poly_pts
-                    .into_iter()
-                    .map(|lps| {
-                        let ijk = geom.lps_to_ijk(lps);
-                        let (un, vn) = plane.ijk_to_norm_uv(geom.dims, ijk);
-                        norm_to_ndc(un, vn)
-                    })
-                    .collect();
-                if pts.len() >= 3 {
-                    emit_miter_ribbon_quads(&pts, half_w, half_h, half_px, c, &mut verts);
+            if let Some(loops_lps) = contour_cache.get(&cache_key) {
+                for poly_pts in loops_lps {
+                    let pts: Vec<[f32; 2]> = poly_pts
+                        .iter()
+                        .map(|&lps| {
+                            let ijk = geom.lps_to_ijk(lps);
+                            let (un, vn) = plane.ijk_to_norm_uv(geom.dims, ijk);
+                            norm_to_ndc(un, vn)
+                        })
+                        .collect();
+                    if pts.len() >= 3 {
+                        emit_miter_ribbon_quads(&pts, half_w, half_h, half_px, c, &mut verts);
+                    }
                 }
             }
         }
@@ -666,13 +947,14 @@ fn build_contour_quad_vertices(
         );
     }
 
-    Ok(verts)
+    Ok((verts, hits, misses))
 }
 
 fn build_oblique_contour_vertices(
     input: &ObliqueContourInput<'_>,
     rois: &mut RoiSet,
-) -> Result<Vec<[f32; 6]>> {
+    contour_cache: &mut SlotContourCache,
+) -> Result<(Vec<[f32; 6]>, usize, usize)> {
     let geom = input.geom;
     let frame = input.frame;
     let [scale_x, scale_y] = input.scale;
@@ -681,6 +963,8 @@ fn build_oblique_contour_vertices(
     let half_px = 1.15_f32;
     let half_w = (vp_w.max(1) as f32) * 0.5;
     let half_h = (vp_h.max(1) as f32) * 0.5;
+    let mut hits = 0usize;
+    let mut misses = 0usize;
 
     let norm_to_ndc = |u_norm: f64, v_norm: f64| -> [f32; 2] {
         [
@@ -700,59 +984,69 @@ fn build_oblique_contour_vertices(
             0.95,
         ];
 
-        let native_loops = if roi.authoritative == RepresentationKind::Contour {
-            let contours = roi.ensure_contour(geom)?;
-            let basis = contours.effective_basis(geom);
-            if basis.is_parallel_to(frame) {
-                let offset = basis.plane_offset_mm(frame.origin_lps);
-                let nearest_k = (offset / basis.slice_step_mm).round() as i32;
-                let dist = (offset - nearest_k as f64 * basis.slice_step_mm).abs();
-                if dist <= 0.45 * basis.slice_step_mm {
-                    Some(
-                        contours
-                            .slices
-                            .get(&nearest_k)
-                            .map(|polys| {
-                                polys
-                                    .iter()
-                                    .map(|p| p.points_lps.clone())
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default(),
-                    )
+        let is_native = roi.authoritative == RepresentationKind::Contour;
+        let cache_key = (roi.id.0, roi.generation, is_native);
+        if !contour_cache.contains_key(&cache_key) {
+            misses += 1;
+            contour_cache.retain(|&(id, _, _), _| id != roi.id.0);
+            let native_loops = if is_native {
+                let contours = roi.ensure_contour(geom)?;
+                let basis = contours.effective_basis(geom);
+                if basis.is_parallel_to(frame) {
+                    let offset = basis.plane_offset_mm(frame.origin_lps);
+                    let nearest_k = (offset / basis.slice_step_mm).round() as i32;
+                    let dist = (offset - nearest_k as f64 * basis.slice_step_mm).abs();
+                    if dist <= 0.45 * basis.slice_step_mm {
+                        Some(
+                            contours
+                                .slices
+                                .get(&nearest_k)
+                                .map(|polys| {
+                                    polys
+                                        .iter()
+                                        .map(|p| p.points_lps.clone())
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
             } else {
                 None
-            }
+            };
+            let loops = match native_loops {
+                Some(l) => l,
+                None => {
+                    let mesh = roi.ensure_mesh(geom)?;
+                    slice_mesh_on_plane_frame(mesh, frame)
+                }
+            };
+            contour_cache.insert(cache_key, loops);
         } else {
-            None
-        };
+            hits += 1;
+        }
 
-        let loops_lps = match native_loops {
-            Some(loops) => loops,
-            None => {
-                let mesh = roi.ensure_mesh(geom)?;
-                slice_mesh_on_plane_frame(mesh, frame)
-            }
-        };
-
-        for poly_pts in loops_lps {
-            let pts: Vec<[f32; 2]> = poly_pts
-                .into_iter()
-                .map(|lps| {
-                    let (un, vn) = frame.lps_to_norm_uv(lps);
-                    norm_to_ndc(un, vn)
-                })
-                .collect();
-            if pts.len() >= 3 {
-                emit_miter_ribbon_quads(&pts, half_w, half_h, half_px, c, &mut verts);
+        if let Some(loops_lps) = contour_cache.get(&cache_key) {
+            for poly_pts in loops_lps {
+                let pts: Vec<[f32; 2]> = poly_pts
+                    .iter()
+                    .map(|&lps| {
+                        let (un, vn) = frame.lps_to_norm_uv(lps);
+                        norm_to_ndc(un, vn)
+                    })
+                    .collect();
+                if pts.len() >= 3 {
+                    emit_miter_ribbon_quads(&pts, half_w, half_h, half_px, c, &mut verts);
+                }
             }
         }
     }
 
-    Ok(verts)
+    Ok((verts, hits, misses))
 }
 
 fn emit_oblique_cut_indicator(

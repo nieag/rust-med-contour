@@ -50,6 +50,17 @@ export function QuadViewport({
     lastPlane: null,
     lastObliqueKey: null,
   });
+  const pendingDragRef = useRef<{
+    mode: "left_mpr" | "right_wl" | "orbit_3d";
+    nx: number;
+    ny: number;
+    sx: number;
+    sy: number;
+    dx: number;
+    dy: number;
+  } | null>(null);
+  const rafIdRef = useRef<number | null>(null);
+  const dragBusyRef = useRef(false);
 
   const [draftPointsLps, setDraftPointsLps] = useState<[number, number, number][]>([]);
   const [draftScreenPts, setDraftScreenPts] = useState<[number, number][]>([]);
@@ -157,6 +168,16 @@ export function QuadViewport({
         const obKey = `${pick.oblique_frame.origin_lps.map((v) => v.toFixed(2)).join(",")}`;
         const sameOblique = !isClick && draggingRef.current.lastObliqueKey === obKey;
         const prevLps = sameOblique ? draggingRef.current.lastLps : null;
+        if (
+          prevLps &&
+          Math.hypot(
+            pick.lps[0] - prevLps[0],
+            pick.lps[1] - prevLps[1],
+            pick.lps[2] - prevLps[2]
+          ) < 0.25
+        ) {
+          return;
+        }
         draggingRef.current.lastLps = pick.lps;
         draggingRef.current.lastObliqueKey = obKey;
         draggingRef.current.lastSlice = null;
@@ -179,6 +200,16 @@ export function QuadViewport({
         draggingRef.current.lastPlane === pick.plane &&
         draggingRef.current.lastSlice === pick.slice_index;
       const prevLps = sameSlice ? draggingRef.current.lastLps : null;
+      if (
+        prevLps &&
+        Math.hypot(
+          pick.lps[0] - prevLps[0],
+          pick.lps[1] - prevLps[1],
+          pick.lps[2] - prevLps[2]
+        ) < 0.25
+      ) {
+        return;
+      }
       draggingRef.current.lastLps = pick.lps;
       draggingRef.current.lastSlice = pick.slice_index;
       draggingRef.current.lastPlane = pick.plane;
@@ -245,8 +276,62 @@ export function QuadViewport({
     }
   };
 
+  const flushPendingDrag = async () => {
+    const pending = pendingDragRef.current;
+    if (!pending) return;
+    if (dragBusyRef.current) {
+      if (rafIdRef.current === null) {
+        rafIdRef.current = window.requestAnimationFrame(() => {
+          rafIdRef.current = null;
+          void flushPendingDrag();
+        });
+      }
+      return;
+    }
+    pendingDragRef.current = null;
+    if (pending.mode === "right_wl" && session) {
+      const wl = session.view_state.window_level;
+      onCommand({
+        type: "set_window_level",
+        center: wl.center - pending.dy * 2.0,
+        width: Math.max(10, wl.width + pending.dx * 3.0),
+      });
+    } else if (pending.mode === "orbit_3d" && session) {
+      const vs = session.view_state;
+      onCommand({
+        type: "set_camera_3d",
+        yaw: vs.camera_yaw + pending.dx * 0.01,
+        pitch: vs.camera_pitch + pending.dy * 0.01,
+        distance: vs.camera_distance,
+      });
+    } else if (
+      pending.mode === "left_mpr" &&
+      tool !== "contour_draw" &&
+      tool !== "sculpt_push" &&
+      tool !== "sculpt_pull"
+    ) {
+      dragBusyRef.current = true;
+      try {
+        await applyToolAt(pending.nx, pending.ny, false, pending.sx, pending.sy);
+      } finally {
+        dragBusyRef.current = false;
+      }
+    }
+    if (pendingDragRef.current !== null && rafIdRef.current === null) {
+      rafIdRef.current = window.requestAnimationFrame(() => {
+        rafIdRef.current = null;
+        void flushPendingDrag();
+      });
+    }
+  };
+
   const handleMouseDown = (e: React.MouseEvent) => {
     const { nx, ny, sx, sy } = toNorm(e);
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    pendingDragRef.current = null;
     if (e.button === 2) {
       draggingRef.current = {
         mode: "right_wl",
@@ -294,32 +379,41 @@ export function QuadViewport({
     d.lastX = e.clientX;
     d.lastY = e.clientY;
 
-    if (d.mode === "right_wl") {
-      const wl = session.view_state.window_level;
-      onCommand({
-        type: "set_window_level",
-        center: wl.center - dy * 2.0,
-        width: Math.max(10, wl.width + dx * 3.0),
-      });
-    } else if (d.mode === "orbit_3d") {
-      const vs = session.view_state;
-      onCommand({
-        type: "set_camera_3d",
-        yaw: vs.camera_yaw + dx * 0.01,
-        pitch: vs.camera_pitch + dy * 0.01,
-        distance: vs.camera_distance,
-      });
-    } else if (
+    if (
       d.mode === "left_mpr" &&
-      tool !== "contour_draw" &&
-      tool !== "sculpt_push" &&
-      tool !== "sculpt_pull"
+      (tool === "contour_draw" || tool === "sculpt_push" || tool === "sculpt_pull")
     ) {
-      void applyToolAt(nx, ny, false, sx, sy);
+      return;
+    }
+
+    const prev = pendingDragRef.current;
+    pendingDragRef.current = {
+      mode: d.mode,
+      nx,
+      ny,
+      sx,
+      sy,
+      dx: prev && prev.mode === d.mode ? prev.dx + dx : dx,
+      dy: prev && prev.mode === d.mode ? prev.dy + dy : dy,
+    };
+    if (rafIdRef.current === null) {
+      rafIdRef.current = window.requestAnimationFrame(() => {
+        rafIdRef.current = null;
+        void flushPendingDrag();
+      });
     }
   };
 
   const handleMouseUp = () => {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    if (pendingDragRef.current?.mode === "left_mpr") {
+      void flushPendingDrag();
+    } else {
+      pendingDragRef.current = null;
+    }
     draggingRef.current.mode = null;
     draggingRef.current.lastLps = null;
     draggingRef.current.lastSlice = null;

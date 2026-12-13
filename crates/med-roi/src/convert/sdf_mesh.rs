@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use glam::DVec3;
+use glam::{DVec3, Vec3};
 use med_core::{PlaneFrame, Result, VolumeGeometry};
 
 use crate::contour::ContourSet;
@@ -8,13 +8,40 @@ use crate::convert::mesh_slice::mesh_to_voxel;
 use crate::mesh::TriangleMesh;
 
 const INF_DIST_SQ: f32 = 1.0e20;
+const BLOCK_SIZE: usize = 8;
 
-/// Inputs for extruding a 2D polygon on `frame` into a 3D slab and booleaning it with a mesh.
+/// 2D footprint of an oblique or orthogonal planar edit slab.
+#[derive(Debug, Clone, Copy)]
+pub enum SlabShape2D<'a> {
+    Capsule {
+        a_uv: [f64; 2],
+        b_uv: [f64; 2],
+        radius_mm: f64,
+    },
+    Polygon(&'a [[f64; 2]]),
+}
+
+/// Inputs for extruding a 2D capsule or polygon on `frame` into a 3D slab and booleaning it with a mesh.
+#[derive(Debug, Clone, Copy)]
 pub struct ObliqueSlabCsgInput<'a> {
     pub frame: &'a PlaneFrame,
-    pub clip_uv: &'a [[f64; 2]],
+    pub shape: SlabShape2D<'a>,
     pub half_thickness_mm: f64,
     pub erase: bool,
+}
+
+/// Persistent ROI-local SDF grid with 8x8x8 active-block tracking for fast incremental Surface Nets.
+#[derive(Debug, Clone)]
+pub struct SdfGridCache {
+    pub geom: VolumeGeometry,
+    pub sdf: Vec<f32>,
+    pub band_limit: f32,
+    block_dims: [usize; 3],
+    active_blocks: Vec<u8>,
+    cell_vertex_scratch: Vec<u32>,
+    untouched_positions: Vec<[f32; 3]>,
+    untouched_indices: Vec<u32>,
+    untouched_bbox: Option<([f64; 3], [f64; 3])>,
 }
 
 const CUBE_EDGES: [(usize, usize); 12] = [
@@ -39,81 +66,203 @@ pub fn surface_nets_sdf(sdf: &[f32], geom: &VolumeGeometry) -> Result<TriangleMe
     if nx < 2 || ny < 2 || nz < 2 || sdf.len() != nx * ny * nz {
         return Ok(TriangleMesh::default());
     }
-
-    let sample = |x: usize, y: usize, z: usize| -> f32 { sdf[x + y * nx + z * nx * ny] };
-
     let cx_dim = nx - 1;
     let cy_dim = ny - 1;
     let cz_dim = nz - 1;
-    let cell_idx =
-        |cx: usize, cy: usize, cz: usize| -> usize { cx + cy * cx_dim + cz * cx_dim * cy_dim };
+    let block_dims = [
+        cx_dim.div_ceil(BLOCK_SIZE),
+        cy_dim.div_ceil(BLOCK_SIZE),
+        cz_dim.div_ceil(BLOCK_SIZE),
+    ];
+    let mut active_blocks = vec![0u8; block_dims[0] * block_dims[1] * block_dims[2]];
+    recompute_active_blocks(
+        sdf,
+        geom.dims,
+        block_dims,
+        &mut active_blocks,
+        [0, block_dims[0] - 1],
+        [0, block_dims[1] - 1],
+        [0, block_dims[2] - 1],
+    );
+    let mut cell_vertex_scratch = vec![u32::MAX; cx_dim * cy_dim * cz_dim];
+    Ok(surface_nets_from_blocks(
+        sdf,
+        geom,
+        block_dims,
+        &active_blocks,
+        &mut cell_vertex_scratch,
+    ))
+}
 
-    let mut cell_vertex = vec![u32::MAX; cx_dim * cy_dim * cz_dim];
+fn recompute_active_blocks(
+    sdf: &[f32],
+    dims: [usize; 3],
+    block_dims: [usize; 3],
+    active_blocks: &mut [u8],
+    bx_range: [usize; 2],
+    by_range: [usize; 2],
+    bz_range: [usize; 2],
+) {
+    let [nx, ny, nz] = dims;
+    let [bmx, bmy, bmz] = block_dims;
+    let cx_dim = nx.saturating_sub(1);
+    let cy_dim = ny.saturating_sub(1);
+    let cz_dim = nz.saturating_sub(1);
+    let xy = nx * ny;
+    let bxy = bmx * bmy;
+
+    for bz in bz_range[0]..=bz_range[1].min(bmz.saturating_sub(1)) {
+        let vz0 = bz * BLOCK_SIZE;
+        let vz1 = ((bz + 1) * BLOCK_SIZE).min(cz_dim);
+        for by in by_range[0]..=by_range[1].min(bmy.saturating_sub(1)) {
+            let vy0 = by * BLOCK_SIZE;
+            let vy1 = ((by + 1) * BLOCK_SIZE).min(cy_dim);
+            for bx in bx_range[0]..=bx_range[1].min(bmx.saturating_sub(1)) {
+                let vx0 = bx * BLOCK_SIZE;
+                let vx1 = ((bx + 1) * BLOCK_SIZE).min(cx_dim);
+                let mut has_neg = false;
+                let mut has_pos = false;
+                'scan: for kz in vz0..=vz1 {
+                    let z_base = kz * xy;
+                    for jy in vy0..=vy1 {
+                        let row_base = z_base + jy * nx;
+                        for ix in vx0..=vx1 {
+                            if sdf[row_base + ix] < 0.0 {
+                                has_neg = true;
+                            } else {
+                                has_pos = true;
+                            }
+                            if has_neg && has_pos {
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+                active_blocks[bx + by * bmx + bz * bxy] = u8::from(has_neg && has_pos);
+            }
+        }
+    }
+}
+
+fn surface_nets_from_blocks(
+    sdf: &[f32],
+    geom: &VolumeGeometry,
+    block_dims: [usize; 3],
+    active_blocks: &[u8],
+    cell_vertex_scratch: &mut [u32],
+) -> TriangleMesh {
+    let [nx, ny, nz] = geom.dims;
+    if nx < 2 || ny < 2 || nz < 2 || sdf.len() != nx * ny * nz {
+        return TriangleMesh::default();
+    }
+    let cx_dim = nx - 1;
+    let cy_dim = ny - 1;
+    let cz_dim = nz - 1;
+    let xy = nx * ny;
+    let cxy = cx_dim * cy_dim;
+    let [bmx, bmy, bmz] = block_dims;
+    let bxy = bmx * bmy;
+
     let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut active_cells: Vec<(usize, usize, usize, usize)> = Vec::new();
 
-    for cz in 0..cz_dim {
-        for cy in 0..cy_dim {
-            for cx in 0..cx_dim {
-                let mut vals = [0.0_f32; 8];
-                let mut mask_bits = 0u8;
-                for (c, val_slot) in vals.iter_mut().enumerate() {
-                    let dx = c & 1;
-                    let dy = (c >> 1) & 1;
-                    let dz = (c >> 2) & 1;
-                    let v = sample(cx + dx, cy + dy, cz + dz);
-                    *val_slot = v;
-                    if v < 0.0 {
-                        mask_bits |= 1 << c;
-                    }
-                }
-                if mask_bits == 0 || mask_bits == 255 {
+    for bz in 0..bmz {
+        let cz0 = bz * BLOCK_SIZE;
+        let cz1 = ((bz + 1) * BLOCK_SIZE).min(cz_dim);
+        for by in 0..bmy {
+            let cy0 = by * BLOCK_SIZE;
+            let cy1 = ((by + 1) * BLOCK_SIZE).min(cy_dim);
+            for bx in 0..bmx {
+                if active_blocks[bx + by * bmx + bz * bxy] == 0 {
                     continue;
                 }
+                let cx0 = bx * BLOCK_SIZE;
+                let cx1 = ((bx + 1) * BLOCK_SIZE).min(cx_dim);
 
-                let mut sum = [0.0_f64; 3];
-                let mut crossings = 0usize;
-                for &(a, b) in &CUBE_EDGES {
-                    let ia = vals[a] < 0.0;
-                    let ib = vals[b] < 0.0;
-                    if ia != ib {
-                        let va = vals[a];
-                        let vb = vals[b];
-                        let denom = va - vb;
-                        let t = if denom.abs() > 1e-12 {
-                            (va / denom).clamp(0.0, 1.0) as f64
-                        } else {
-                            0.5
-                        };
-                        let ax = (a & 1) as f64;
-                        let ay = ((a >> 1) & 1) as f64;
-                        let az = ((a >> 2) & 1) as f64;
-                        let bx = (b & 1) as f64;
-                        let by = ((b >> 1) & 1) as f64;
-                        let bz = ((b >> 2) & 1) as f64;
-                        sum[0] += ax + t * (bx - ax);
-                        sum[1] += ay + t * (by - ay);
-                        sum[2] += az + t * (bz - az);
-                        crossings += 1;
+                for cz in cz0..cz1 {
+                    let z0_base = cz * xy;
+                    let z1_base = z0_base + xy;
+                    let cz_cbase = cz * cxy;
+                    for cy in cy0..cy1 {
+                        let y00 = z0_base + cy * nx;
+                        let y10 = y00 + nx;
+                        let y01 = z1_base + cy * nx;
+                        let y11 = y01 + nx;
+                        let c_row = cz_cbase + cy * cx_dim;
+                        for cx in cx0..cx1 {
+                            let vals = [
+                                sdf[y00 + cx],
+                                sdf[y00 + cx + 1],
+                                sdf[y10 + cx],
+                                sdf[y10 + cx + 1],
+                                sdf[y01 + cx],
+                                sdf[y01 + cx + 1],
+                                sdf[y11 + cx],
+                                sdf[y11 + cx + 1],
+                            ];
+                            let mut mask_bits = 0u8;
+                            for (c, &v) in vals.iter().enumerate() {
+                                if v < 0.0 {
+                                    mask_bits |= 1 << c;
+                                }
+                            }
+                            if mask_bits == 0 || mask_bits == 255 {
+                                continue;
+                            }
+
+                            let mut sum = [0.0_f64; 3];
+                            let mut crossings = 0usize;
+                            for &(a, b) in &CUBE_EDGES {
+                                let ia = vals[a] < 0.0;
+                                let ib = vals[b] < 0.0;
+                                if ia != ib {
+                                    let va = vals[a];
+                                    let vb = vals[b];
+                                    let denom = va - vb;
+                                    let t = if denom.abs() > 1e-12 {
+                                        (va / denom).clamp(0.0, 1.0) as f64
+                                    } else {
+                                        0.5
+                                    };
+                                    let ax = (a & 1) as f64;
+                                    let ay = ((a >> 1) & 1) as f64;
+                                    let az = ((a >> 2) & 1) as f64;
+                                    let bx = (b & 1) as f64;
+                                    let by = ((b >> 1) & 1) as f64;
+                                    let bz = ((b >> 2) & 1) as f64;
+                                    sum[0] += ax + t * (bx - ax);
+                                    sum[1] += ay + t * (by - ay);
+                                    sum[2] += az + t * (bz - az);
+                                    crossings += 1;
+                                }
+                            }
+                            if crossings == 0 {
+                                continue;
+                            }
+                            let inv = 1.0 / crossings as f64;
+                            let mut u = sum[0] * inv;
+                            let mut v = sum[1] * inv;
+                            let mut w = sum[2] * inv;
+                            project_to_trilinear_zero(&vals, &mut u, &mut v, &mut w);
+                            let ijk = [cx as f64 + u, cy as f64 + v, cz as f64 + w];
+                            let lps = geom.ijk_to_lps(ijk);
+                            let v_id = positions.len() as u32;
+                            positions.push([lps[0] as f32, lps[1] as f32, lps[2] as f32]);
+                            let cidx = c_row + cx;
+                            cell_vertex_scratch[cidx] = v_id;
+                            active_cells.push((cx, cy, cz, cidx));
+                        }
                     }
                 }
-                if crossings == 0 {
-                    continue;
-                }
-                let inv = 1.0 / crossings as f64;
-                let mut u = sum[0] * inv;
-                let mut v = sum[1] * inv;
-                let mut w = sum[2] * inv;
-                project_to_trilinear_zero(&vals, &mut u, &mut v, &mut w);
-                let ijk = [cx as f64 + u, cy as f64 + v, cz as f64 + w];
-                let lps = geom.ijk_to_lps(ijk);
-                let v_id = positions.len() as u32;
-                positions.push([lps[0] as f32, lps[1] as f32, lps[2] as f32]);
-                cell_vertex[cell_idx(cx, cy, cz)] = v_id;
             }
         }
     }
 
-    let mut indices: Vec<u32> = Vec::new();
+    if active_cells.is_empty() {
+        return TriangleMesh::default();
+    }
+
+    let mut indices: Vec<u32> = Vec::with_capacity(active_cells.len() * 6);
     let emit_quad = |indices: &mut Vec<u32>, a: u32, b: u32, c: u32, d: u32, flip: bool| {
         if a == u32::MAX || b == u32::MAX || c == u32::MAX || d == u32::MAX {
             return;
@@ -125,55 +274,45 @@ pub fn surface_nets_sdf(sdf: &[f32], geom: &VolumeGeometry) -> Result<TriangleMe
         }
     };
 
-    for cz in 1..cz_dim {
-        for cy in 1..cy_dim {
-            for cx in 0..cx_dim {
-                let s0 = sample(cx, cy, cz) < 0.0;
-                let s1 = sample(cx + 1, cy, cz) < 0.0;
-                if s0 != s1 {
-                    let a = cell_vertex[cell_idx(cx, cy - 1, cz - 1)];
-                    let b = cell_vertex[cell_idx(cx, cy, cz - 1)];
-                    let c = cell_vertex[cell_idx(cx, cy, cz)];
-                    let d = cell_vertex[cell_idx(cx, cy - 1, cz)];
-                    emit_quad(&mut indices, a, b, c, d, !s0);
-                }
+    for &(cx, cy, cz, cidx) in &active_cells {
+        let base = cx + cy * nx + cz * xy;
+        let s0 = sdf[base] < 0.0;
+        let v_c = cell_vertex_scratch[cidx];
+
+        if cy >= 1 && cz >= 1 {
+            let s1 = sdf[base + 1] < 0.0;
+            if s0 != s1 {
+                let a = cell_vertex_scratch[cidx - cx_dim - cxy];
+                let b = cell_vertex_scratch[cidx - cxy];
+                let d = cell_vertex_scratch[cidx - cx_dim];
+                emit_quad(&mut indices, a, b, v_c, d, !s0);
+            }
+        }
+        if cx >= 1 && cz >= 1 {
+            let s1 = sdf[base + nx] < 0.0;
+            if s0 != s1 {
+                let a = cell_vertex_scratch[cidx - 1 - cxy];
+                let b = cell_vertex_scratch[cidx - 1];
+                let d = cell_vertex_scratch[cidx - cxy];
+                emit_quad(&mut indices, a, b, v_c, d, !s0);
+            }
+        }
+        if cx >= 1 && cy >= 1 {
+            let s1 = sdf[base + xy] < 0.0;
+            if s0 != s1 {
+                let a = cell_vertex_scratch[cidx - 1 - cx_dim];
+                let b = cell_vertex_scratch[cidx - cx_dim];
+                let d = cell_vertex_scratch[cidx - 1];
+                emit_quad(&mut indices, a, b, v_c, d, !s0);
             }
         }
     }
 
-    for cz in 1..cz_dim {
-        for cy in 0..cy_dim {
-            for cx in 1..cx_dim {
-                let s0 = sample(cx, cy, cz) < 0.0;
-                let s1 = sample(cx, cy + 1, cz) < 0.0;
-                if s0 != s1 {
-                    let a = cell_vertex[cell_idx(cx - 1, cy, cz - 1)];
-                    let b = cell_vertex[cell_idx(cx - 1, cy, cz)];
-                    let c = cell_vertex[cell_idx(cx, cy, cz)];
-                    let d = cell_vertex[cell_idx(cx, cy, cz - 1)];
-                    emit_quad(&mut indices, a, b, c, d, !s0);
-                }
-            }
-        }
+    for &(_, _, _, cidx) in &active_cells {
+        cell_vertex_scratch[cidx] = u32::MAX;
     }
 
-    for cz in 0..cz_dim {
-        for cy in 1..cy_dim {
-            for cx in 1..cx_dim {
-                let s0 = sample(cx, cy, cz) < 0.0;
-                let s1 = sample(cx, cy, cz + 1) < 0.0;
-                if s0 != s1 {
-                    let a = cell_vertex[cell_idx(cx - 1, cy - 1, cz)];
-                    let b = cell_vertex[cell_idx(cx, cy - 1, cz)];
-                    let c = cell_vertex[cell_idx(cx, cy, cz)];
-                    let d = cell_vertex[cell_idx(cx - 1, cy, cz)];
-                    emit_quad(&mut indices, a, b, c, d, !s0);
-                }
-            }
-        }
-    }
-
-    Ok(TriangleMesh::new(positions, indices))
+    TriangleMesh::new(positions, indices)
 }
 
 #[inline]
@@ -639,62 +778,284 @@ pub fn apply_oblique_slab_csg(
     mesh: &TriangleMesh,
     input: &ObliqueSlabCsgInput<'_>,
 ) -> Result<TriangleMesh> {
-    if input.clip_uv.len() < 3 {
-        return Ok(mesh.clone());
-    }
+    let mut scratch = None;
+    let (edited, _) = apply_oblique_slab_csg_cached(&mut scratch, mesh, input)?;
+    Ok(edited)
+}
+
+#[derive(Clone, Copy)]
+struct SlabBoundsUv {
+    cu_min: f64,
+    cu_max: f64,
+    cv_min: f64,
+    cv_max: f64,
+    half_t: f64,
+}
+
+struct UntouchedPart {
+    positions: Vec<[f32; 3]>,
+    indices: Vec<u32>,
+    bbox: Option<([f64; 3], [f64; 3])>,
+}
+
+/// Incremental version of [`apply_oblique_slab_csg`] that reuses and updates `cache` across strokes,
+/// returning `(edited_mesh, cache_hit)`.
+pub fn apply_oblique_slab_csg_cached(
+    cache: &mut Option<SdfGridCache>,
+    mesh: &TriangleMesh,
+    input: &ObliqueSlabCsgInput<'_>,
+) -> Result<(TriangleMesh, bool)> {
+    let (cu_min, cu_max, cv_min, cv_max) = match input.shape {
+        SlabShape2D::Capsule {
+            a_uv,
+            b_uv,
+            radius_mm,
+        } => {
+            if radius_mm <= 0.1 {
+                return Ok((mesh.clone(), cache.is_some()));
+            }
+            (
+                a_uv[0].min(b_uv[0]) - radius_mm,
+                a_uv[0].max(b_uv[0]) + radius_mm,
+                a_uv[1].min(b_uv[1]) - radius_mm,
+                a_uv[1].max(b_uv[1]) + radius_mm,
+            )
+        }
+        SlabShape2D::Polygon(pts) => {
+            if pts.len() < 3 {
+                return Ok((mesh.clone(), cache.is_some()));
+            }
+            let mut u0 = f64::INFINITY;
+            let mut u1 = f64::NEG_INFINITY;
+            let mut v0 = f64::INFINITY;
+            let mut v1 = f64::NEG_INFINITY;
+            for &[u, v] in pts {
+                u0 = u0.min(u);
+                u1 = u1.max(u);
+                v0 = v0.min(v);
+                v1 = v1.max(v);
+            }
+            (u0, u1, v0, v1)
+        }
+    };
+
     if mesh.is_empty() && input.erase {
-        return Ok(TriangleMesh::default());
+        return Ok((TriangleMesh::default(), cache.is_some()));
     }
 
     let frame = input.frame;
     let half_t = input.half_thickness_mm.max(0.5);
-    let mut cu_min = f64::INFINITY;
-    let mut cu_max = f64::NEG_INFINITY;
-    let mut cv_min = f64::INFINITY;
-    let mut cv_max = f64::NEG_INFINITY;
-    for &[u, v] in input.clip_uv {
-        cu_min = cu_min.min(u);
-        cu_max = cu_max.max(u);
-        cv_min = cv_min.min(v);
-        cv_max = cv_max.max(v);
+    let bounds = SlabBoundsUv {
+        cu_min,
+        cu_max,
+        cv_min,
+        cv_max,
+        half_t,
+    };
+    let cull_pad = half_t + 3.0;
+    let (cull_min, cull_max) = slab_lps_aabb(frame, cu_min, cu_max, cv_min, cv_max, cull_pad);
+
+    if let Some(c) = cache.as_ref()
+        && let Some((ub_min, ub_max)) = c.untouched_bbox
+    {
+        let overlaps =
+            (0..3).all(|axis| ub_min[axis] <= cull_max[axis] && ub_max[axis] >= cull_min[axis]);
+        if overlaps {
+            *cache = None;
+        }
     }
 
+    if let Some(c) = cache.as_mut() {
+        let h = c.geom.spacing_mm[0];
+        let slab_pad = half_t + 2.5 * h;
+        let (slab_min, slab_max) = slab_lps_aabb(frame, cu_min, cu_max, cv_min, cv_max, slab_pad);
+        let fits = c.contains_aabb_with_margin(slab_min, slab_max, h);
+        if !fits && !c.expand_to_fit(slab_min, slab_max, (half_t + 5.0 * h).max(6.0))? {
+            *cache = None;
+        }
+    }
+
+    if let Some(c) = cache.as_mut() {
+        apply_slab_to_cache(c, input, bounds);
+        let edited = extract_mesh_from_cache(c);
+        return Ok((edited, true));
+    }
+
+    let (active_mesh, out_positions, out_indices) =
+        split_components_by_aabb(mesh, cull_min, cull_max);
+
+    if active_mesh.is_empty() && input.erase {
+        return Ok((mesh.clone(), false));
+    }
+
+    let untouched_bbox = compute_bbox_f64(&out_positions);
+    let untouched = UntouchedPart {
+        positions: out_positions,
+        indices: out_indices,
+        bbox: untouched_bbox,
+    };
+    let mut new_cache = build_sdf_cache_from_mesh(&active_mesh, frame, bounds, untouched)?;
+    apply_slab_to_cache(&mut new_cache, input, bounds);
+    let edited = extract_mesh_from_cache(&mut new_cache);
+    *cache = Some(new_cache);
+    Ok((edited, false))
+}
+
+fn slab_lps_aabb(
+    frame: &PlaneFrame,
+    cu_min: f64,
+    cu_max: f64,
+    cv_min: f64,
+    cv_max: f64,
+    pad: f64,
+) -> ([f64; 3], [f64; 3]) {
     let frame_o = DVec3::from(frame.origin_lps);
     let frame_u = DVec3::from(frame.u_axis);
     let frame_v = DVec3::from(frame.v_axis);
     let frame_n = DVec3::from(frame.normal);
-    let cull_pad = half_t + 3.0;
-
-    let mut cull_min = [f64::INFINITY; 3];
-    let mut cull_max = [f64::NEG_INFINITY; 3];
-    for &u in &[cu_min - cull_pad, cu_max + cull_pad] {
-        for &v in &[cv_min - cull_pad, cv_max + cull_pad] {
-            for &w in &[-cull_pad, cull_pad] {
+    let mut out_min = [f64::INFINITY; 3];
+    let mut out_max = [f64::NEG_INFINITY; 3];
+    for &u in &[cu_min - pad, cu_max + pad] {
+        for &v in &[cv_min - pad, cv_max + pad] {
+            for &w in &[-pad, pad] {
                 let pt = (frame_o + frame_u * u + frame_v * v + frame_n * w).to_array();
                 for axis in 0..3 {
-                    cull_min[axis] = cull_min[axis].min(pt[axis]);
-                    cull_max[axis] = cull_max[axis].max(pt[axis]);
+                    out_min[axis] = out_min[axis].min(pt[axis]);
+                    out_max[axis] = out_max[axis].max(pt[axis]);
                 }
             }
         }
     }
+    (out_min, out_max)
+}
 
-    let (active_mesh, mut out_positions, mut out_indices) =
-        split_components_by_aabb(mesh, cull_min, cull_max);
+fn compute_bbox_f64(positions: &[[f32; 3]]) -> Option<([f64; 3], [f64; 3])> {
+    if positions.is_empty() {
+        return None;
+    }
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    for &p in positions {
+        for axis in 0..3 {
+            let v = p[axis] as f64;
+            bmin[axis] = bmin[axis].min(v);
+            bmax[axis] = bmax[axis].max(v);
+        }
+    }
+    Some((bmin, bmax))
+}
 
-    if active_mesh.is_empty() && input.erase {
-        return Ok(mesh.clone());
+impl SdfGridCache {
+    fn contains_aabb_with_margin(&self, bmin: [f64; 3], bmax: [f64; 3], margin: f64) -> bool {
+        let h = self.geom.spacing_mm[0];
+        let o = self.geom.origin_lps;
+        let [lx, ly, lz] = self.geom.dims;
+        let gmax = [
+            o[0] + (lx.saturating_sub(1)) as f64 * h,
+            o[1] + (ly.saturating_sub(1)) as f64 * h,
+            o[2] + (lz.saturating_sub(1)) as f64 * h,
+        ];
+        (0..3).all(|axis| bmin[axis] >= o[axis] + margin && bmax[axis] <= gmax[axis] - margin)
     }
 
-    let edited = apply_oblique_slab_csg_active(&active_mesh, input)?;
-    if out_positions.is_empty() {
-        return Ok(edited);
-    }
+    fn expand_to_fit(&mut self, slab_min: [f64; 3], slab_max: [f64; 3], pad: f64) -> Result<bool> {
+        let h = self.geom.spacing_mm[0];
+        let old_o = self.geom.origin_lps;
+        let [ox, oy, oz] = self.geom.dims;
+        let old_max = [
+            old_o[0] + (ox.saturating_sub(1)) as f64 * h,
+            old_o[1] + (oy.saturating_sub(1)) as f64 * h,
+            old_o[2] + (oz.saturating_sub(1)) as f64 * h,
+        ];
+        let mut new_o = [0.0_f64; 3];
+        let mut new_dims = [0usize; 3];
+        for axis in 0..3 {
+            let lo = old_o[axis].min(slab_min[axis] - pad);
+            let hi = old_max[axis].max(slab_max[axis] + pad);
+            new_o[axis] = (lo / h).floor() * h;
+            let snapped_hi = (hi / h).ceil() * h;
+            new_dims[axis] = (((snapped_hi - new_o[axis]) / h).round() as usize + 1).max(3);
+            if new_dims[axis] > 128 {
+                return Ok(false);
+            }
+        }
+        let [nx, ny, nz] = new_dims;
+        let shift_x = ((old_o[0] - new_o[0]) / h).round().max(0.0) as usize;
+        let shift_y = ((old_o[1] - new_o[1]) / h).round().max(0.0) as usize;
+        let shift_z = ((old_o[2] - new_o[2]) / h).round().max(0.0) as usize;
+        if shift_x + ox > nx || shift_y + oy > ny || shift_z + oz > nz {
+            return Ok(false);
+        }
 
-    let base_v = out_positions.len() as u32;
-    out_positions.extend_from_slice(&edited.positions);
-    out_indices.extend(edited.indices.iter().map(|&idx| idx + base_v));
-    Ok(TriangleMesh::new(out_positions, out_indices))
+        let mut new_sdf = vec![self.band_limit; nx * ny * nz];
+        let old_xy = ox * oy;
+        let new_xy = nx * ny;
+        for kz in 0..oz {
+            let src_z = kz * old_xy;
+            let dst_z = (kz + shift_z) * new_xy;
+            for jy in 0..oy {
+                let src_start = src_z + jy * ox;
+                let dst_start = dst_z + (jy + shift_y) * nx + shift_x;
+                new_sdf[dst_start..(dst_start + ox)]
+                    .copy_from_slice(&self.sdf[src_start..(src_start + ox)]);
+            }
+        }
+
+        let cx_dim = nx - 1;
+        let cy_dim = ny - 1;
+        let cz_dim = nz - 1;
+        let block_dims = [
+            cx_dim.div_ceil(BLOCK_SIZE),
+            cy_dim.div_ceil(BLOCK_SIZE),
+            cz_dim.div_ceil(BLOCK_SIZE),
+        ];
+        let mut active_blocks = vec![0u8; block_dims[0] * block_dims[1] * block_dims[2]];
+        recompute_active_blocks(
+            &new_sdf,
+            new_dims,
+            block_dims,
+            &mut active_blocks,
+            [0, block_dims[0] - 1],
+            [0, block_dims[1] - 1],
+            [0, block_dims[2] - 1],
+        );
+        self.geom = VolumeGeometry::axis_aligned(new_dims, new_o, [h, h, h])?;
+        self.sdf = new_sdf;
+        self.block_dims = block_dims;
+        self.active_blocks = active_blocks;
+        self.cell_vertex_scratch
+            .resize(cx_dim * cy_dim * cz_dim, u32::MAX);
+        self.cell_vertex_scratch.fill(u32::MAX);
+        Ok(true)
+    }
+}
+
+fn extract_mesh_from_cache(cache: &mut SdfGridCache) -> TriangleMesh {
+    let edited = surface_nets_from_blocks(
+        &cache.sdf,
+        &cache.geom,
+        cache.block_dims,
+        &cache.active_blocks,
+        &mut cache.cell_vertex_scratch,
+    );
+    if cache.untouched_positions.is_empty() || cache.untouched_indices.is_empty() {
+        return edited;
+    }
+    if edited.is_empty() {
+        return TriangleMesh::new(
+            cache.untouched_positions.clone(),
+            cache.untouched_indices.clone(),
+        );
+    }
+    let mut positions =
+        Vec::with_capacity(cache.untouched_positions.len() + edited.positions.len());
+    positions.extend_from_slice(&cache.untouched_positions);
+    positions.extend_from_slice(&edited.positions);
+    let base_v = cache.untouched_positions.len() as u32;
+    let mut indices = Vec::with_capacity(cache.untouched_indices.len() + edited.indices.len());
+    indices.extend_from_slice(&cache.untouched_indices);
+    indices.extend(edited.indices.iter().map(|&idx| idx + base_v));
+    TriangleMesh::new(positions, indices)
 }
 
 fn split_components_by_aabb(
@@ -797,20 +1158,12 @@ fn split_components_by_aabb(
     (active_mesh, keep_pos, keep_idx)
 }
 
-fn apply_oblique_slab_csg_active(
+fn build_sdf_cache_from_mesh(
     mesh: &TriangleMesh,
-    input: &ObliqueSlabCsgInput<'_>,
-) -> Result<TriangleMesh> {
-    if input.clip_uv.len() < 3 {
-        return Ok(mesh.clone());
-    }
-    if mesh.is_empty() && input.erase {
-        return Ok(TriangleMesh::default());
-    }
-
-    let frame = input.frame;
-    let half_t = input.half_thickness_mm.max(0.5);
-
+    frame: &PlaneFrame,
+    bounds: SlabBoundsUv,
+    untouched: UntouchedPart,
+) -> Result<SdfGridCache> {
     let mut min_lps = [f64::INFINITY; 3];
     let mut max_lps = [f64::NEG_INFINITY; 3];
     for &p in &mesh.positions {
@@ -821,27 +1174,17 @@ fn apply_oblique_slab_csg_active(
         }
     }
 
-    let mut cu_min = f64::INFINITY;
-    let mut cu_max = f64::NEG_INFINITY;
-    let mut cv_min = f64::INFINITY;
-    let mut cv_max = f64::NEG_INFINITY;
-    let frame_o = DVec3::from(frame.origin_lps);
-    let frame_u = DVec3::from(frame.u_axis);
-    let frame_v = DVec3::from(frame.v_axis);
-    let frame_n = DVec3::from(frame.normal);
-
-    for &[u, v] in input.clip_uv {
-        cu_min = cu_min.min(u);
-        cu_max = cu_max.max(u);
-        cv_min = cv_min.min(v);
-        cv_max = cv_max.max(v);
-        for &sign in &[-1.0_f64, 1.0_f64] {
-            let pt = (frame_o + frame_u * u + frame_v * v + frame_n * (sign * half_t)).to_array();
-            for axis in 0..3 {
-                min_lps[axis] = min_lps[axis].min(pt[axis]);
-                max_lps[axis] = max_lps[axis].max(pt[axis]);
-            }
-        }
+    let (slab_min, slab_max) = slab_lps_aabb(
+        frame,
+        bounds.cu_min,
+        bounds.cu_max,
+        bounds.cv_min,
+        bounds.cv_max,
+        bounds.half_t,
+    );
+    for axis in 0..3 {
+        min_lps[axis] = min_lps[axis].min(slab_min[axis]);
+        max_lps[axis] = max_lps[axis].max(slab_max[axis]);
     }
 
     let max_ext = (max_lps[0] - min_lps[0])
@@ -851,7 +1194,7 @@ fn apply_oblique_slab_csg_active(
     let raw_h = 0.75_f64.max(max_ext / 96.0);
     let h = snap_grid_step(raw_h);
 
-    let pad = (half_t + 3.0 * h).max(3.5);
+    let pad = (bounds.half_t + 5.0 * h).max(6.0);
     let mut origin = [0.0_f64; 3];
     let mut dims = [0usize; 3];
     for axis in 0..3 {
@@ -864,52 +1207,51 @@ fn apply_oblique_slab_csg_active(
     let total = lx * ly * lz;
     let xy_count = lx * ly;
 
-    let band_limit = (half_t + 4.0 * h) as f32;
+    let band_limit = (bounds.half_t + 4.0 * h) as f32;
     let init_dist_sq = (2.5 * h as f32).powi(2);
 
-    let mut mesh_sdf = if mesh.is_empty() {
+    let mesh_sdf = if mesh.is_empty() {
         vec![band_limit; total]
     } else {
         let mask = mesh_to_voxel(mesh, &local_geom)?;
         let mut dist_sq = vec![init_dist_sq; total];
         let inv_h = 1.0 / h;
         let band_cells = 2_isize;
+        let ox32 = origin[0] as f32;
+        let oy32 = origin[1] as f32;
+        let oz32 = origin[2] as f32;
+        let h32 = h as f32;
+        let n_verts = mesh.positions.len();
 
         for tri in mesh.indices.chunks_exact(3) {
             let i0 = tri[0] as usize;
             let i1 = tri[1] as usize;
             let i2 = tri[2] as usize;
-            if i0 >= mesh.positions.len()
-                || i1 >= mesh.positions.len()
-                || i2 >= mesh.positions.len()
-            {
+            if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
                 continue;
             }
-            let a = DVec3::new(
-                mesh.positions[i0][0] as f64,
-                mesh.positions[i0][1] as f64,
-                mesh.positions[i0][2] as f64,
-            );
-            let b = DVec3::new(
-                mesh.positions[i1][0] as f64,
-                mesh.positions[i1][1] as f64,
-                mesh.positions[i1][2] as f64,
-            );
-            let c = DVec3::new(
-                mesh.positions[i2][0] as f64,
-                mesh.positions[i2][1] as f64,
-                mesh.positions[i2][2] as f64,
-            );
+            let a = Vec3::from(mesh.positions[i0]);
+            let b = Vec3::from(mesh.positions[i1]);
+            let c = Vec3::from(mesh.positions[i2]);
+
+            let cross = (b - a).cross(c - a);
+            let cross_len = cross.length();
+            let has_normal = cross_len > 1e-6;
+            let unit_n = if has_normal {
+                cross / cross_len
+            } else {
+                Vec3::ZERO
+            };
 
             let t_min = [
-                a.x.min(b.x).min(c.x),
-                a.y.min(b.y).min(c.y),
-                a.z.min(b.z).min(c.z),
+                a.x.min(b.x).min(c.x) as f64,
+                a.y.min(b.y).min(c.y) as f64,
+                a.z.min(b.z).min(c.z) as f64,
             ];
             let t_max = [
-                a.x.max(b.x).max(c.x),
-                a.y.max(b.y).max(c.y),
-                a.z.max(b.z).max(c.z),
+                a.x.max(b.x).max(c.x) as f64,
+                a.y.max(b.y).max(c.y) as f64,
+                a.z.max(b.z).max(c.z) as f64,
             ];
 
             let ix_lo =
@@ -929,15 +1271,24 @@ fn apply_oblique_slab_csg_active(
                 .max(0) as usize;
 
             for iz in iz_lo..=iz_hi {
-                let pz = origin[2] + iz as f64 * h;
+                let pz = oz32 + iz as f32 * h32;
+                let z_base = iz * xy_count;
                 for iy in iy_lo..=iy_hi {
-                    let py = origin[1] + iy as f64 * h;
-                    let row_base = iy * lx + iz * xy_count;
+                    let py = oy32 + iy as f32 * h32;
+                    let row_base = z_base + iy * lx;
                     for ix in ix_lo..=ix_hi {
-                        let px = origin[0] + ix as f64 * h;
-                        let d2 = point_to_triangle_dist_sq(DVec3::new(px, py, pz), a, b, c) as f32;
                         let idx = row_base + ix;
-                        if d2 < dist_sq[idx] {
+                        let best = dist_sq[idx];
+                        let px = ox32 + ix as f32 * h32;
+                        let p = Vec3::new(px, py, pz);
+                        if has_normal {
+                            let dp = (p - a).dot(unit_n);
+                            if dp * dp >= best {
+                                continue;
+                            }
+                        }
+                        let d2 = point_to_triangle_dist_sq_f32(p, a, b, c);
+                        if d2 < best {
                             dist_sq[idx] = d2;
                         }
                     }
@@ -961,21 +1312,58 @@ fn apply_oblique_slab_csg_active(
         sdf
     };
 
-    let segs = build_polygon_segs(input.clip_uv);
-    let slab_pad = half_t + 2.5 * h;
-    let mut slab_min_lps = [f64::INFINITY; 3];
-    let mut slab_max_lps = [f64::NEG_INFINITY; 3];
-    for &u in &[cu_min - slab_pad, cu_max + slab_pad] {
-        for &v in &[cv_min - slab_pad, cv_max + slab_pad] {
-            for &w in &[-slab_pad, slab_pad] {
-                let pt = (frame_o + frame_u * u + frame_v * v + frame_n * w).to_array();
-                for axis in 0..3 {
-                    slab_min_lps[axis] = slab_min_lps[axis].min(pt[axis]);
-                    slab_max_lps[axis] = slab_max_lps[axis].max(pt[axis]);
-                }
-            }
-        }
-    }
+    let cx_dim = lx - 1;
+    let cy_dim = ly - 1;
+    let cz_dim = lz - 1;
+    let block_dims = [
+        cx_dim.div_ceil(BLOCK_SIZE),
+        cy_dim.div_ceil(BLOCK_SIZE),
+        cz_dim.div_ceil(BLOCK_SIZE),
+    ];
+    let mut active_blocks = vec![0u8; block_dims[0] * block_dims[1] * block_dims[2]];
+    recompute_active_blocks(
+        &mesh_sdf,
+        dims,
+        block_dims,
+        &mut active_blocks,
+        [0, block_dims[0] - 1],
+        [0, block_dims[1] - 1],
+        [0, block_dims[2] - 1],
+    );
+    let cell_vertex_scratch = vec![u32::MAX; cx_dim * cy_dim * cz_dim];
+
+    Ok(SdfGridCache {
+        geom: local_geom,
+        sdf: mesh_sdf,
+        band_limit,
+        block_dims,
+        active_blocks,
+        cell_vertex_scratch,
+        untouched_positions: untouched.positions,
+        untouched_indices: untouched.indices,
+        untouched_bbox: untouched.bbox,
+    })
+}
+
+fn apply_slab_to_cache(
+    cache: &mut SdfGridCache,
+    input: &ObliqueSlabCsgInput<'_>,
+    bounds: SlabBoundsUv,
+) {
+    let frame = input.frame;
+    let h = cache.geom.spacing_mm[0];
+    let origin = cache.geom.origin_lps;
+    let [lx, ly, lz] = cache.geom.dims;
+    let xy_count = lx * ly;
+    let slab_pad = bounds.half_t + 2.5 * h;
+    let (slab_min_lps, slab_max_lps) = slab_lps_aabb(
+        frame,
+        bounds.cu_min,
+        bounds.cu_max,
+        bounds.cv_min,
+        bounds.cv_max,
+        slab_pad,
+    );
 
     let inv_h = 1.0 / h;
     let bi_lo = (((slab_min_lps[0] - origin[0]) * inv_h).floor() as isize).max(0) as usize;
@@ -991,40 +1379,99 @@ fn apply_oblique_slab_csg_active(
         .min(lz as isize - 1)
         .max(0) as usize;
 
-    let half_t32 = half_t as f32;
+    let poly_segs = match input.shape {
+        SlabShape2D::Polygon(pts) => Some(build_polygon_segs(pts)),
+        SlabShape2D::Capsule { .. } => None,
+    };
+    let half_t32 = bounds.half_t as f32;
+    let u_lo = bounds.cu_min - slab_pad;
+    let u_hi = bounds.cu_max + slab_pad;
+    let v_lo = bounds.cv_min - slab_pad;
+    let v_hi = bounds.cv_max + slab_pad;
+
+    let frame_o = DVec3::from(frame.origin_lps);
+    let frame_u = DVec3::from(frame.u_axis);
+    let frame_v = DVec3::from(frame.v_axis);
+    let frame_n = DVec3::from(frame.normal);
+
     for iz in bk_lo..=bk_hi {
         let pz = origin[2] + iz as f64 * h;
+        let z_base = iz * xy_count;
         for iy in bj_lo..=bj_hi {
             let py = origin[1] + iy as f64 * h;
-            let row_base = iy * lx + iz * xy_count;
+            let row_base = z_base + iy * lx;
             for ix in bi_lo..=bi_hi {
                 let px = origin[0] + ix as f64 * h;
-                let p = [px, py, pz];
-                let d_z = frame.signed_distance_mm(p).abs();
+                let rel = DVec3::new(px, py, pz) - frame_o;
+                let d_z = rel.dot(frame_n).abs();
                 if d_z > slab_pad {
                     continue;
                 }
-                let [u, v] = frame.lps_to_uv_mm(p);
-                if u < cu_min - slab_pad
-                    || u > cu_max + slab_pad
-                    || v < cv_min - slab_pad
-                    || v > cv_max + slab_pad
-                {
+                let u = rel.dot(frame_u);
+                if u < u_lo || u > u_hi {
                     continue;
                 }
-                let s2 = point_to_polygon_sdf_2d(u, v, &segs) as f32;
+                let v = rel.dot(frame_v);
+                if v < v_lo || v > v_hi {
+                    continue;
+                }
+                let s2 = match (&input.shape, poly_segs.as_ref()) {
+                    (
+                        SlabShape2D::Capsule {
+                            a_uv,
+                            b_uv,
+                            radius_mm,
+                        },
+                        _,
+                    ) => (dist_point_to_segment_2d(u, v, *a_uv, *b_uv) - *radius_mm) as f32,
+                    (_, Some(segs)) => point_to_polygon_sdf_2d(u, v, segs) as f32,
+                    _ => continue,
+                };
                 let slab = rounded_cap_sdf(s2, d_z as f32, half_t32);
                 let idx = row_base + ix;
-                mesh_sdf[idx] = if input.erase {
-                    mesh_sdf[idx].max(-slab)
+                cache.sdf[idx] = if input.erase {
+                    cache.sdf[idx].max(-slab)
                 } else {
-                    mesh_sdf[idx].min(slab)
+                    cache.sdf[idx].min(slab)
                 };
             }
         }
     }
 
-    surface_nets_sdf(&mesh_sdf, &local_geom)
+    let cx_dim = lx - 1;
+    let cy_dim = ly - 1;
+    let cz_dim = lz - 1;
+    let bx_lo = bi_lo.saturating_sub(1) / BLOCK_SIZE;
+    let bx_hi = (bi_hi.min(cx_dim.saturating_sub(1))) / BLOCK_SIZE;
+    let by_lo = bj_lo.saturating_sub(1) / BLOCK_SIZE;
+    let by_hi = (bj_hi.min(cy_dim.saturating_sub(1))) / BLOCK_SIZE;
+    let bz_lo = bk_lo.saturating_sub(1) / BLOCK_SIZE;
+    let bz_hi = (bk_hi.min(cz_dim.saturating_sub(1))) / BLOCK_SIZE;
+
+    recompute_active_blocks(
+        &cache.sdf,
+        cache.geom.dims,
+        cache.block_dims,
+        &mut cache.active_blocks,
+        [bx_lo, bx_hi],
+        [by_lo, by_hi],
+        [bz_lo, bz_hi],
+    );
+}
+
+#[inline]
+fn dist_point_to_segment_2d(px: f64, py: f64, a: [f64; 2], b: [f64; 2]) -> f64 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let ab2 = abx * abx + aby * aby;
+    let t = if ab2 > 1e-18 {
+        (((px - a[0]) * abx + (py - a[1]) * aby) / ab2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = px - (a[0] + t * abx);
+    let dy = py - (a[1] + t * aby);
+    (dx * dx + dy * dy).sqrt()
 }
 
 fn snap_grid_step(raw_h: f64) -> f64 {
@@ -1079,7 +1526,8 @@ fn point_to_polygon_sdf_2d(px: f64, py: f64, segs: &[Seg2D]) -> f64 {
     if inside { -dist } else { dist }
 }
 
-fn point_to_triangle_dist_sq(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> f64 {
+#[inline]
+fn point_to_triangle_dist_sq_f32(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f32 {
     let ab = b - a;
     let ac = c - a;
     let ap = p - a;
@@ -1122,7 +1570,7 @@ fn point_to_triangle_dist_sq(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> f64 {
     }
 
     let sum = va + vb + vc;
-    if sum.abs() < 1e-18 {
+    if sum.abs() < 1e-12 {
         return ap
             .length_squared()
             .min(bp.length_squared())
