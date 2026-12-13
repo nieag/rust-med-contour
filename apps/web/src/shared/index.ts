@@ -17,11 +17,15 @@ export type {
   WindowLevel,
 } from "./types";
 
+export * from "./hubFilter";
 export * from "./spatialProjection";
 export type {
   ClientWsMessage,
   CollabCursor,
   CollabPeer,
+  HubCaseEntry,
+  HubCatalogResponse,
+  HubRoomSnapshot,
   PendingCollabCommand,
   ServerWsMessage,
   SpatialPresence,

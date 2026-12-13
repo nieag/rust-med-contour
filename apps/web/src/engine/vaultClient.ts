@@ -1,4 +1,5 @@
 import type {
+  HubCatalogResponse,
   VaultBranch,
   VaultCase,
   VaultCommit,
@@ -70,6 +71,10 @@ export class VaultHttpClient {
 
   getStatus(): Promise<VaultStatus> {
     return this.requestJson<VaultStatus>("/v1/status");
+  }
+
+  getHubCatalog(): Promise<HubCatalogResponse> {
+    return this.requestJson<HubCatalogResponse>("/v1/hub");
   }
 
   listCases(): Promise<VaultCase[]> {

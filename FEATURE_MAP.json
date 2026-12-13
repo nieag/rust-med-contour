@@ -133,6 +133,23 @@
       ],
       "qa_checks": ["websocket_live_collab_presence_late_join_and_lock_notifications"]
     },
+    "vault_hub": {
+      "summary": "Default-landing Data Vault Hub with aggregated /v1/hub catalog, search/filter/sort across cases, ROI/commit/lock inspector, ML release builder, live room monitor, case import, and one-click Open in Viewer.",
+      "crates": ["med-vault-types", "med-vault-server"],
+      "commands": [],
+      "mcp_tools": [],
+      "ui_files": [
+        "apps/web/src/shared/hubFilter.ts",
+        "apps/web/src/engine/vaultClient.ts",
+        "apps/web/src/framework/useVault.ts",
+        "apps/web/src/features/VaultHub.tsx",
+        "apps/web/src/features/HubInspector.tsx",
+        "apps/web/src/features/HubImportModal.tsx",
+        "apps/web/src/features/TopBar.tsx",
+        "apps/web/src/App.tsx"
+      ],
+      "qa_checks": ["websocket_live_collab_presence_late_join_and_lock_notifications"]
+    },
     "performance_budgets": {
       "summary": "Incremental SDF grid & active-block Surface Nets caching, render slice/GPU buffer caching, rAF drag coalescing, and deterministic release-mode latency budgets in CI.",
       "crates": ["med-roi", "med-render", "med-app", "med-cli"],

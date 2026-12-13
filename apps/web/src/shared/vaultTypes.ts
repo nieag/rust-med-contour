@@ -1,4 +1,4 @@
-import type { RepresentationKind, RtRoiType } from "./types";
+import type { RepresentationKind, RtRoiType, SlicePlane } from "./types";
 
 export interface VaultStatus {
   cases: number;
@@ -100,8 +100,6 @@ export interface VaultUploadCommitRequest {
   edit_commands: unknown[];
 }
 
-import type { SlicePlane } from "./types";
-
 export interface VaultConnectionConfig {
   serverUrl: string;
   token: string;
@@ -191,3 +189,31 @@ export type ServerWsMessage =
     }
   | { type: "error"; message: string }
   | { type: "pong" };
+
+export interface HubRoomSnapshot {
+  case_id: string;
+  peer_count: number;
+  peer_actors: string[];
+  pending_commands: number;
+}
+
+export interface HubCaseEntry {
+  case: VaultCase;
+  branches: VaultBranch[];
+  commit_count: number;
+  latest_commit: VaultCommit | null;
+  lock_count: number;
+  latest_lock_id: string | null;
+  release_ids: string[];
+  active_peers: string[];
+  pending_commands: number;
+  updated_at: number;
+}
+
+export interface HubCatalogResponse {
+  status: VaultStatus;
+  cases: HubCaseEntry[];
+  locks: VaultLock[];
+  releases: VaultRelease[];
+  active_rooms: HubRoomSnapshot[];
+}
