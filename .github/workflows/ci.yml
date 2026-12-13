@@ -37,7 +37,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run deterministic architecture guardrails
-        run: python3 scripts/guardrails.py
+        run: cargo run --locked -p xtask -- guardrails
 
       - name: Check Rust formatting (workspace)
         run: cargo fmt --all -- --check

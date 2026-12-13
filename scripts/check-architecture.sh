@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 echo "==> 1. Running Poteto deterministic guardrails..."
-python3 scripts/guardrails.py
+cargo run -p xtask -- guardrails
 
 echo "==> 2. Running cargo clippy (zero warnings, zero unwrap/expect/allow)..."
 cargo clippy --workspace --all-targets -- -D warnings

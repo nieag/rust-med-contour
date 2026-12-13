@@ -29,25 +29,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Determine release version and verify Cargo.toml alignment
-        id: meta
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            VERSION="${GITHUB_REF_NAME}"
-            TAG_BASE="${VERSION#v}"
-            TAG_BASE="${TAG_BASE%%-*}"
-            CARGO_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-            if [[ "${TAG_BASE}" != "${CARGO_VER}" ]]; then
-              echo "::error::Tag ${VERSION} base semver (${TAG_BASE}) does not match Cargo.toml workspace.package.version (${CARGO_VER})"
-              exit 1
-            fi
-          else
-            VERSION="${{ inputs.version_label }}"
-          fi
-          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
-
       - name: Install Mesa Vulkan software driver
         run: |
           sudo apt-get update
@@ -59,11 +40,30 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt, clippy
 
+      - name: Determine release version and verify Cargo.toml alignment
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+            TAG_BASE="${VERSION#v}"
+            TAG_BASE="${TAG_BASE%%-*}"
+            CARGO_VER="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "med-core") | .version')"
+            if [[ "${TAG_BASE}" != "${CARGO_VER}" ]]; then
+              echo "::error::Tag ${VERSION} base semver (${TAG_BASE}) does not match Cargo.toml workspace.package.version (${CARGO_VER})"
+              exit 1
+            fi
+          else
+            VERSION="${{ inputs.version_label }}"
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
       - name: Run deterministic architecture guardrails
-        run: python3 scripts/guardrails.py
+        run: cargo run --locked -p xtask -- guardrails
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
@@ -128,7 +128,7 @@ jobs:
           fi
           ARCHIVE="rust-med-contour-${VERSION}-${TARGET}.tar.gz"
           tar -C dist -czf "dist/${ARCHIVE}" "${STAGE}"
-          (cd dist && python3 -c "import hashlib, sys; p = sys.argv[1]; print(f'{hashlib.sha256(open(p, \"rb\").read()).hexdigest()}  {p}')" "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          (cd dist && if command -v sha256sum >/dev/null 2>&1; then sha256sum "${ARCHIVE}"; else shasum -a 256 "${ARCHIVE}"; fi > "${ARCHIVE}.sha256")
           rm -rf "dist/${STAGE}"
 
       - name: Package release archive (Windows)
@@ -288,7 +288,7 @@ jobs:
           cp "apps/desktop/src-tauri/target/${TARGET}/release/med-desktop" "dist-desktop/${STAGE}/"
           ARCHIVE="${STAGE}.tar.gz"
           tar -C dist-desktop -czf "dist-desktop/${ARCHIVE}" "${STAGE}"
-          (cd dist-desktop && python3 -c "import hashlib, sys; p = sys.argv[1]; print(f'{hashlib.sha256(open(p, \"rb\").read()).hexdigest()}  {p}')" "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          (cd dist-desktop && if command -v sha256sum >/dev/null 2>&1; then sha256sum "${ARCHIVE}"; else shasum -a 256 "${ARCHIVE}"; fi > "${ARCHIVE}.sha256")
           rm -rf "dist-desktop/${STAGE}"
 
       - name: Package desktop archive (Windows)
