@@ -5,6 +5,7 @@ members = [
     "crates/med-roi",
     "crates/med-io",
     "crates/med-render",
+    "crates/med-app",
 ]
 exclude = ["apps/desktop/src-tauri"]
 
@@ -18,6 +19,7 @@ med-core = { path = "crates/med-core" }
 med-roi = { path = "crates/med-roi" }
 med-io = { path = "crates/med-io" }
 med-render = { path = "crates/med-render" }
+med-app = { path = "crates/med-app" }
 
 wgpu = "24.0"
 glam = "0.34"
