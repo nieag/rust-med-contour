@@ -1,0 +1,24 @@
+# Build artifacts
+target/
+**/*.rs.bk
+apps/desktop/src-tauri/gen/
+
+# Node / Web
+node_modules/
+apps/web/dist/
+apps/web/src/wasm-pkg/
+*.tsbuildinfo
+
+# QA / generated artifacts
+artifacts/
+.med-vault-server/
+*.png
+*.nii
+*.nii.gz
+*.dcm
+!apps/desktop/src-tauri/icons/icon.png
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
