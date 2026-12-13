@@ -4,6 +4,7 @@ members = [
     "crates/med-core",
     "crates/med-roi",
     "crates/med-io",
+    "crates/med-render",
 ]
 exclude = ["apps/desktop/src-tauri"]
 
@@ -16,6 +17,7 @@ license = "MIT OR Apache-2.0"
 med-core = { path = "crates/med-core" }
 med-roi = { path = "crates/med-roi" }
 med-io = { path = "crates/med-io" }
+med-render = { path = "crates/med-render" }
 
 wgpu = "24.0"
 glam = "0.34"
