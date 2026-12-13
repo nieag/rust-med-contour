@@ -11,6 +11,7 @@ members = [
     "crates/med-app",
     "crates/med-mcp",
     "crates/med-cli",
+    "crates/med-wasm",
     "crates/med-vault-server",
 ]
 exclude = ["apps/desktop/src-tauri"]
