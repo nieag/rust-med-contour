@@ -12,10 +12,14 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+med-core = { workspace = true }
+med-io = { workspace = true }
+med-roi = { workspace = true }
 med-vault = { workspace = true }
 med-vault-types = { workspace = true }
 med-cas = { workspace = true }
 axum = { workspace = true }
+base64 = { workspace = true }
 tokio = { workspace = true }
 tower-http = { workspace = true }
 clap = { workspace = true }
@@ -24,7 +28,5 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-med-core = { workspace = true }
-med-io = { workspace = true }
-med-roi = { workspace = true }
+reqwest = { workspace = true }
 tempfile = { workspace = true }

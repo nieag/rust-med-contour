@@ -4,17 +4,26 @@
 
 use std::sync::Arc;
 
+use axum::Json;
+use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
-use med_vault::{AuthPrincipal, Vault, map_cas_err, to_cas_hash};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use med_core::ImageVolume;
+use med_io::{read_nifti_bytes, read_rtstruct_bytes, write_nifti_gz_bytes, write_rtstruct_bytes};
+use med_roi::RoiSet;
+use med_vault::{
+    AuthPrincipal, CommitInput, Vault, load_volume, load_voxel_mask, map_cas_err, to_cas_hash,
+};
 use med_vault_types::{
     CaseId, CommitId, CreateLockRequest, CreateReleaseRequest, CreateTokenRequest,
-    CreateTokenResponse, LockId, ObjectId, ReleaseId, Role, SyncMissingBlobsRequest,
-    SyncMissingBlobsResponse, SyncNegotiateRequest, SyncPushRequest, VaultError,
+    CreateTokenResponse, LockId, ObjectId, ProvenanceEdgeKind, ReleaseId, Role,
+    SyncMissingBlobsRequest, SyncMissingBlobsResponse, SyncNegotiateRequest, SyncPushRequest,
+    UploadCommitRequest, VaultError,
 };
 use serde_json::json;
 use thiserror::Error;
@@ -73,10 +82,19 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/healthz", get(healthz))
         .route("/v1/status", get(get_status))
         .route("/v1/cases", get(list_cases))
+        .route("/v1/cases/{case_id}/branches", get(list_case_branches))
         .route("/v1/cases/{case_id}/commits", get(list_case_commits))
+        .route(
+            "/v1/cases/{case_id}/commits/upload",
+            post(upload_case_commit),
+        )
         .route("/v1/commits/{commit_id}", get(get_commit_detail))
+        .route("/v1/commits/{commit_id}/nifti", get(get_commit_nifti))
+        .route("/v1/commits/{commit_id}/rtstruct", get(get_commit_rtstruct))
         .route("/v1/locks", get(list_locks).post(create_lock))
         .route("/v1/locks/{lock_id}", get(get_lock))
+        .route("/v1/locks/{lock_id}/image.nii.gz", get(get_lock_image))
+        .route("/v1/locks/{lock_id}/labels.nii.gz", get(get_lock_labels))
         .route("/v1/releases", get(list_releases).post(create_release))
         .route("/v1/releases/{release_id}", get(get_release))
         .route("/v1/sync/negotiate", post(sync_negotiate))
@@ -129,6 +147,18 @@ async fn list_cases(
     Ok(Json(cases))
 }
 
+async fn list_case_branches(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(case_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate(&state, &headers, Role::Viewer).await?;
+    let cid = CaseId::new(case_id)?;
+    let vault = Arc::clone(&state.vault);
+    let branches = run_blocking(move || vault.list_branches(Some(&cid))).await?;
+    Ok(Json(branches))
+}
+
 async fn list_case_commits(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -141,6 +171,79 @@ async fn list_case_commits(
     Ok(Json(commits))
 }
 
+async fn upload_case_commit(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(case_id): Path<String>,
+    Json(req): Json<UploadCommitRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = authenticate(&state, &headers, Role::Editor).await?;
+    let cid = CaseId::new(case_id)?;
+    let vault = Arc::clone(&state.vault);
+    let commit = run_blocking(move || {
+        let volume = if let Some(ref b64) = req.nifti_gz_b64 {
+            let bytes = STANDARD
+                .decode(b64)
+                .map_err(|e| VaultError::InvalidInput(format!("invalid nifti base64: {e}")))?;
+            read_nifti_bytes(&bytes)?
+        } else if let Some(ref prev_cid) = req.reuse_volume_from_commit {
+            vault.checkout_commit(prev_cid)?.volume
+        } else {
+            return Err(VaultError::InvalidInput(
+                "upload requires either nifti_gz_b64 or reuse_volume_from_commit".into(),
+            ));
+        };
+
+        let mut rois = if let Some(ref b64) = req.rtstruct_b64
+            && !b64.is_empty()
+        {
+            let bytes = STANDARD
+                .decode(b64)
+                .map_err(|e| VaultError::InvalidInput(format!("invalid rtstruct base64: {e}")))?;
+            read_rtstruct_bytes(&bytes, &volume.geometry)?
+        } else {
+            RoiSet::new()
+        };
+
+        if vault.get_case(&cid)?.is_none() {
+            let modality = req
+                .modality
+                .clone()
+                .unwrap_or_else(|| volume.modality.clone());
+            let description = req
+                .description
+                .clone()
+                .unwrap_or_else(|| volume.series_description.clone());
+            vault.create_case(cid.clone(), None, modality, description)?;
+        }
+
+        let initial_provenance = if req.parents.is_empty() {
+            vec![(
+                ProvenanceEdgeKind::ImportedFrom,
+                format!("editor:{}", principal.actor),
+                serde_json::json!({ "source": "web_upload" }),
+            )]
+        } else {
+            vec![]
+        };
+
+        vault.commit_state(CommitInput {
+            case_id: &cid,
+            branch: &req.branch,
+            expected_branch_head: req.expected_branch_head,
+            parents: req.parents,
+            volume: &volume,
+            rois: &mut rois,
+            edit_commands: &req.edit_commands,
+            author: &principal.actor,
+            message: &req.message,
+            initial_provenance,
+        })
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(commit)))
+}
+
 async fn get_commit_detail(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -151,6 +254,115 @@ async fn get_commit_detail(
     let vault = Arc::clone(&state.vault);
     let detail = run_blocking(move || vault.commit_detail(&cid)).await?;
     Ok(Json(detail))
+}
+
+async fn get_commit_nifti(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(commit_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = authenticate(&state, &headers, Role::Viewer).await?;
+    let cid = CommitId::parse(commit_id)?;
+    let vault = Arc::clone(&state.vault);
+    let bytes = run_blocking(move || {
+        let checked = vault.checkout_commit(&cid)?;
+        Ok(write_nifti_gz_bytes(&checked.volume)?)
+    })
+    .await?;
+    Ok(binary_attachment(
+        bytes,
+        "application/gzip",
+        "attachment; filename=\"image.nii.gz\"",
+    ))
+}
+
+async fn get_commit_rtstruct(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(commit_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = authenticate(&state, &headers, Role::Viewer).await?;
+    let cid = CommitId::parse(commit_id)?;
+    let vault = Arc::clone(&state.vault);
+    let bytes = run_blocking(move || {
+        let mut checked = vault.checkout_commit(&cid)?;
+        Ok(write_rtstruct_bytes(&checked.volume, &mut checked.rois)?)
+    })
+    .await?;
+    Ok(binary_attachment(
+        bytes,
+        "application/dicom",
+        "attachment; filename=\"structures.rtstruct.dcm\"",
+    ))
+}
+
+async fn get_lock_image(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(lock_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = authenticate(&state, &headers, Role::Viewer).await?;
+    let lid = LockId::new(lock_id)?;
+    let vault = Arc::clone(&state.vault);
+    let bytes = run_blocking(move || {
+        let lock = vault.verify_lock(&lid)?;
+        let commit = vault
+            .get_commit(&lock.commit_id)?
+            .ok_or_else(|| VaultError::NotFound(format!("commit '{}'", lock.commit_id)))?;
+        let volume = load_volume(vault.cas(), &commit.volume_id)?;
+        Ok(write_nifti_gz_bytes(&volume)?)
+    })
+    .await?;
+    Ok(binary_attachment(
+        bytes,
+        "application/gzip",
+        "attachment; filename=\"image.nii.gz\"",
+    ))
+}
+
+async fn get_lock_labels(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(lock_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = authenticate(&state, &headers, Role::Viewer).await?;
+    let lid = LockId::new(lock_id)?;
+    let vault = Arc::clone(&state.vault);
+    let bytes = run_blocking(move || {
+        let lock = vault.verify_lock(&lid)?;
+        let commit = vault
+            .get_commit(&lock.commit_id)?
+            .ok_or_else(|| VaultError::NotFound(format!("commit '{}'", lock.commit_id)))?;
+        let volume = load_volume(vault.cas(), &commit.volume_id)?;
+        let [nx, ny, nz] = volume.geometry.dims;
+        let mut label_voxels = vec![0.0f32; volume.geometry.voxel_count()];
+        let mut sorted_pins = lock.pinned_rois.clone();
+        sorted_pins.sort_by_key(|p| p.roi_id);
+
+        for (idx, pin) in sorted_pins.iter().enumerate() {
+            let label_val = (idx + 1) as f32;
+            let mask = load_voxel_mask(vault.cas(), &pin.rasterized_mask_blob)?;
+            for k in 0..nz {
+                for j in 0..ny {
+                    for i in 0..nx {
+                        if mask.get(i, j, k) {
+                            let lin = volume.geometry.linear_index(i, j, k);
+                            label_voxels[lin] = label_val;
+                        }
+                    }
+                }
+            }
+        }
+        let labels_vol =
+            ImageVolume::new(volume.geometry, label_voxels, "SEG", "Combined ROI Labels")?;
+        Ok(write_nifti_gz_bytes(&labels_vol)?)
+    })
+    .await?;
+    Ok(binary_attachment(
+        bytes,
+        "application/gzip",
+        "attachment; filename=\"labels.nii.gz\"",
+    ))
 }
 
 async fn list_locks(
@@ -371,4 +583,19 @@ where
         .await
         .map_err(|e| ApiError(VaultError::Transport(format!("worker join error: {e}"))))?;
     joined.map_err(ApiError)
+}
+
+fn binary_attachment(
+    bytes: Vec<u8>,
+    content_type: &'static str,
+    disposition: &'static str,
+) -> Response {
+    let mut resp = bytes.into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static(disposition),
+    );
+    resp
 }

@@ -22,5 +22,6 @@ pub use model::{
 pub use sync::{
     CommitDetailResponse, CreateLockRequest, CreateReleaseRequest, CreateTokenRequest,
     CreateTokenResponse, SyncMissingBlobsRequest, SyncMissingBlobsResponse, SyncNegotiateRequest,
-    SyncNegotiateResponse, SyncPushRequest, SyncPushResponse, SyncPushStatus, VaultStatus,
+    SyncNegotiateResponse, SyncPushRequest, SyncPushResponse, SyncPushStatus, UploadCommitRequest,
+    VaultStatus,
 };

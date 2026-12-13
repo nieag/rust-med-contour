@@ -105,6 +105,21 @@ pub struct CommitDetailResponse {
     pub provenance: Vec<ProvenanceEdge>,
 }
 
+/// Request to upload and commit an editor session snapshot (NIfTI volume + RTSTRUCT ROIs).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UploadCommitRequest {
+    pub branch: BranchName,
+    pub expected_branch_head: Option<CommitId>,
+    pub parents: Vec<CommitId>,
+    pub message: String,
+    pub modality: Option<String>,
+    pub description: Option<String>,
+    pub reuse_volume_from_commit: Option<CommitId>,
+    pub nifti_gz_b64: Option<String>,
+    pub rtstruct_b64: Option<String>,
+    pub edit_commands: Vec<serde_json::Value>,
+}
+
 /// Health, counts, and integrity summary for a vault instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultStatus {

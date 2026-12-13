@@ -1,12 +1,17 @@
 use std::sync::Arc;
 
-use med_io::{PhantomKind, generate_phantom, read_nifti_mask_bytes};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use med_io::{
+    PhantomKind, generate_phantom, read_nifti_bytes, read_nifti_mask_bytes, read_rtstruct_bytes,
+    write_nifti_gz_bytes, write_rtstruct_bytes,
+};
 use med_roi::RepresentationKind;
 use med_vault::{CommitInput, PushOutcome, RemoteVaultClient, Vault};
 use med_vault_server::{ServerState, build_router};
 use med_vault_types::{
-    ActorId, BranchName, CaseId, CreateLockRequest, CreateReleaseRequest, CreateTokenRequest,
-    LockId, ReleaseId, Role, VaultError,
+    ActorId, BranchName, BranchRef, CaseId, CommitRecord, CreateLockRequest, CreateReleaseRequest,
+    CreateTokenRequest, LockId, LockRecord, ReleaseId, Role, UploadCommitRequest, VaultError,
 };
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -218,6 +223,130 @@ fn end_to_end_sync_rbac_lock_release_and_remote_fetch() -> TestResult {
     assert_eq!(status.locks, 1);
     assert_eq!(status.releases, 1);
     assert!(status.audit_chain_valid);
+
+    handle.abort();
+    Ok(())
+}
+
+#[test]
+fn editor_upload_checkout_lock_and_nifti_download() -> TestResult {
+    let rt = tokio::runtime::Runtime::new()?;
+    let server_dir = TempDir::new()?;
+    let server_vault = Arc::new(Vault::open(server_dir.path())?);
+    let admin_token = server_vault
+        .ensure_bootstrap_admin(Some("editor-test-token"))?
+        .ok_or("expected bootstrap token")?;
+    let (base_url, handle) = spawn_test_server(&rt, Arc::clone(&server_vault))?;
+
+    let http = reqwest::blocking::Client::builder().no_proxy().build()?;
+    let (volume, mut rois) = generate_phantom(PhantomKind::Pelvis)?;
+    let nifti_bytes = write_nifti_gz_bytes(&volume)?;
+    let rtstruct_bytes = write_rtstruct_bytes(&volume, &mut rois)?;
+
+    let upload_1 = UploadCommitRequest {
+        branch: BranchName::new("main")?,
+        expected_branch_head: None,
+        parents: vec![],
+        message: "Initial web upload".into(),
+        modality: Some("CT".into()),
+        description: Some("Pelvis web demo".into()),
+        reuse_volume_from_commit: None,
+        nifti_gz_b64: Some(STANDARD.encode(&nifti_bytes)),
+        rtstruct_b64: Some(STANDARD.encode(&rtstruct_bytes)),
+        edit_commands: vec![serde_json::json!({"type": "load_phantom", "kind": "pelvis"})],
+    };
+
+    let resp_1 = http
+        .post(format!("{base_url}/v1/cases/web-case-01/commits/upload"))
+        .bearer_auth(&admin_token)
+        .json(&upload_1)
+        .send()?;
+    assert_eq!(resp_1.status(), reqwest::StatusCode::CREATED);
+    let commit_1: CommitRecord = resp_1.json()?;
+    assert_eq!(commit_1.rois.len(), rois.rois.len());
+
+    let branches: Vec<BranchRef> = http
+        .get(format!("{base_url}/v1/cases/web-case-01/branches"))
+        .bearer_auth(&admin_token)
+        .send()?
+        .json()?;
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].head_commit_id, commit_1.commit_id);
+
+    let dl_nifti = http
+        .get(format!(
+            "{base_url}/v1/commits/{}/nifti",
+            commit_1.commit_id
+        ))
+        .bearer_auth(&admin_token)
+        .send()?
+        .bytes()?;
+    let loaded_vol = read_nifti_bytes(&dl_nifti)?;
+    assert_eq!(loaded_vol.geometry.dims, volume.geometry.dims);
+
+    let dl_rt = http
+        .get(format!(
+            "{base_url}/v1/commits/{}/rtstruct",
+            commit_1.commit_id
+        ))
+        .bearer_auth(&admin_token)
+        .send()?
+        .bytes()?;
+    let loaded_rois = read_rtstruct_bytes(&dl_rt, &loaded_vol.geometry)?;
+    assert_eq!(loaded_rois.rois.len(), rois.rois.len());
+
+    let upload_2 = UploadCommitRequest {
+        branch: BranchName::new("main")?,
+        expected_branch_head: Some(commit_1.commit_id.clone()),
+        parents: vec![commit_1.commit_id.clone()],
+        message: "Second edit reusing volume".into(),
+        modality: None,
+        description: None,
+        reuse_volume_from_commit: Some(commit_1.commit_id.clone()),
+        nifti_gz_b64: None,
+        rtstruct_b64: Some(STANDARD.encode(&rtstruct_bytes)),
+        edit_commands: vec![],
+    };
+    let resp_2 = http
+        .post(format!("{base_url}/v1/cases/web-case-01/commits/upload"))
+        .bearer_auth(&admin_token)
+        .json(&upload_2)
+        .send()?;
+    assert_eq!(resp_2.status(), reqwest::StatusCode::CREATED);
+    let commit_2: CommitRecord = resp_2.json()?;
+    assert_eq!(commit_2.volume_id, commit_1.volume_id);
+
+    let lock_req = CreateLockRequest {
+        commit_id: commit_2.commit_id,
+        reason: "Web lock test".into(),
+        lock_id: Some(LockId::new("lock_web_01")?),
+    };
+    let lock_resp: LockRecord = http
+        .post(format!("{base_url}/v1/locks"))
+        .bearer_auth(&admin_token)
+        .json(&lock_req)
+        .send()?
+        .json()?;
+    assert_eq!(lock_resp.lock_id.as_str(), "lock_web_01");
+
+    let lock_img = http
+        .get(format!("{base_url}/v1/locks/lock_web_01/image.nii.gz"))
+        .bearer_auth(&admin_token)
+        .send()?
+        .bytes()?;
+    assert_eq!(
+        read_nifti_bytes(&lock_img)?.geometry.dims,
+        volume.geometry.dims
+    );
+
+    let lock_labels = http
+        .get(format!("{base_url}/v1/locks/lock_web_01/labels.nii.gz"))
+        .bearer_auth(&admin_token)
+        .send()?
+        .bytes()?;
+    let labels_vol = read_nifti_bytes(&lock_labels)?;
+    assert_eq!(labels_vol.geometry.dims, volume.geometry.dims);
+    assert!(labels_vol.voxels.iter().any(|&v| v >= 1.0));
 
     handle.abort();
     Ok(())
