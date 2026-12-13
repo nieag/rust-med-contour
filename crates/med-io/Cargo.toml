@@ -1,0 +1,18 @@
+[package]
+name = "med-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+med-core = { workspace = true }
+med-roi = { workspace = true }
+dicom-core = { workspace = true }
+dicom-dictionary-std = { workspace = true }
+dicom-object = { workspace = true }
+flate2 = { workspace = true }
+glam = { workspace = true }
+serde = { workspace = true }

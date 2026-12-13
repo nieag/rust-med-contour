@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/med-core",
     "crates/med-roi",
+    "crates/med-io",
 ]
 exclude = ["apps/desktop/src-tauri"]
 
@@ -14,6 +15,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 med-core = { path = "crates/med-core" }
 med-roi = { path = "crates/med-roi" }
+med-io = { path = "crates/med-io" }
 
 wgpu = "24.0"
 glam = "0.34"
