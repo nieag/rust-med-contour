@@ -1,0 +1,17 @@
+services:
+  med-vault:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      MED_VAULT_DATA_DIR: /data
+      MED_VAULT_BIND: 0.0.0.0:8080
+      MED_VAULT_ADMIN_TOKEN: ${MED_VAULT_ADMIN_TOKEN:-}
+    volumes:
+      - med-vault-data:/data
+    restart: unless-stopped
+
+volumes:
+  med-vault-data:

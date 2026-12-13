@@ -1,0 +1,211 @@
+use std::sync::Arc;
+
+use med_io::{PhantomKind, generate_phantom, read_nifti_mask_bytes};
+use med_roi::RepresentationKind;
+use med_vault::{CommitInput, PushOutcome, RemoteVaultClient, Vault};
+use med_vault_server::{ServerState, build_router};
+use med_vault_types::{
+    ActorId, BranchName, CaseId, CreateLockRequest, CreateReleaseRequest, CreateTokenRequest,
+    LockId, ReleaseId, Role, VaultError,
+};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn spawn_test_server(
+    rt: &tokio::runtime::Runtime,
+    vault: Arc<Vault>,
+) -> Result<(String, tokio::task::JoinHandle<()>), Box<dyn std::error::Error>> {
+    let (base_url, handle) = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let app = build_router(ServerState { vault });
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok::<_, std::io::Error>((format!("http://{addr}"), handle))
+    })?;
+    Ok((base_url, handle))
+}
+
+#[test]
+fn end_to_end_sync_rbac_lock_release_and_remote_fetch() -> TestResult {
+    let rt = tokio::runtime::Runtime::new()?;
+    let server_dir = TempDir::new()?;
+    let alice_dir = TempDir::new()?;
+    let bob_dir = TempDir::new()?;
+    let ml_cache_dir = TempDir::new()?;
+    let export_dir = TempDir::new()?;
+
+    let server_vault = Arc::new(Vault::open(server_dir.path())?);
+    let admin_token = server_vault
+        .ensure_bootstrap_admin(Some("admin-test-token"))?
+        .ok_or("expected bootstrap token")?;
+    let (base_url, handle) = spawn_test_server(&rt, Arc::clone(&server_vault))?;
+
+    let admin_client = RemoteVaultClient::new(&base_url, Some(admin_token))?;
+    let alice_tok = admin_client
+        .create_token(&CreateTokenRequest {
+            actor: ActorId::new("alice")?,
+            role: Role::Editor,
+            label: "alice-ws".into(),
+        })?
+        .token;
+    let bob_tok = admin_client
+        .create_token(&CreateTokenRequest {
+            actor: ActorId::new("bob")?,
+            role: Role::Editor,
+            label: "bob-ws".into(),
+        })?
+        .token;
+    let reviewer_tok = admin_client
+        .create_token(&CreateTokenRequest {
+            actor: ActorId::new("dr_jones")?,
+            role: Role::Reviewer,
+            label: "reviewer-ws".into(),
+        })?
+        .token;
+    let ml_tok = admin_client
+        .create_token(&CreateTokenRequest {
+            actor: ActorId::new("ml_worker")?,
+            role: Role::Viewer,
+            label: "ml-cluster".into(),
+        })?
+        .token;
+
+    let alice_client = RemoteVaultClient::new(&base_url, Some(alice_tok))?;
+    let bob_client = RemoteVaultClient::new(&base_url, Some(bob_tok))?;
+    let reviewer_client = RemoteVaultClient::new(&base_url, Some(reviewer_tok))?;
+    let ml_client = RemoteVaultClient::new(&base_url, Some(ml_tok))?;
+
+    let alice_vault = Vault::open(alice_dir.path())?;
+    let bob_vault = Vault::open(bob_dir.path())?;
+    let ml_cache = Vault::open(ml_cache_dir.path())?;
+
+    let case_id = CaseId::new("pelvis-sync-01")?;
+    let branch = BranchName::new("main")?;
+    let alice = ActorId::new("alice")?;
+    let bob = ActorId::new("bob")?;
+
+    alice_vault.create_case(case_id.clone(), None, "CT", "Sync test case")?;
+    let (volume, mut rois) = generate_phantom(PhantomKind::Pelvis)?;
+    let contour_id = rois
+        .rois
+        .iter()
+        .find(|r| r.authoritative == RepresentationKind::Contour)
+        .map(|r| r.id)
+        .ok_or("missing contour ROI")?;
+    let mesh_id = rois
+        .rois
+        .iter()
+        .find(|r| r.authoritative == RepresentationKind::Mesh)
+        .map(|r| r.id)
+        .ok_or("missing mesh ROI")?;
+
+    let c1 = alice_vault.commit_state(CommitInput {
+        case_id: &case_id,
+        branch: &branch,
+        expected_parent: None,
+        extra_parents: vec![],
+        volume: &volume,
+        rois: &mut rois,
+        edit_commands: &[],
+        author: &alice,
+        message: "Base phantom",
+        initial_provenance: vec![],
+    })?;
+
+    let push1 = alice_client.push(&alice_vault, &case_id, &branch, &alice, true)?;
+    assert!(matches!(push1, PushOutcome::Updated { .. }));
+
+    bob_client.pull(&bob_vault, Some(&case_id))?;
+
+    let mut alice_rois = alice_vault.checkout_commit(&c1.commit_id)?.rois;
+    alice_rois.get_mut_or_err(contour_id)?.metadata.name = "Rectum_A".into();
+    let _ca = alice_vault.commit_state(CommitInput {
+        case_id: &case_id,
+        branch: &branch,
+        expected_parent: Some(c1.commit_id.clone()),
+        extra_parents: vec![],
+        volume: &volume,
+        rois: &mut alice_rois,
+        edit_commands: &[],
+        author: &alice,
+        message: "Alice contour rename",
+        initial_provenance: vec![],
+    })?;
+    let push_a = alice_client.push(&alice_vault, &case_id, &branch, &alice, true)?;
+    assert!(matches!(push_a, PushOutcome::Updated { .. }));
+
+    let mut bob_rois = bob_vault.checkout_commit(&c1.commit_id)?.rois;
+    bob_rois.get_mut_or_err(mesh_id)?.metadata.name = "Bladder_B".into();
+    let _cb = bob_vault.commit_state(CommitInput {
+        case_id: &case_id,
+        branch: &branch,
+        expected_parent: Some(c1.commit_id),
+        extra_parents: vec![],
+        volume: &volume,
+        rois: &mut bob_rois,
+        edit_commands: &[],
+        author: &bob,
+        message: "Bob mesh rename",
+        initial_provenance: vec![],
+    })?;
+    let push_b = bob_client.push(&bob_vault, &case_id, &branch, &bob, true)?;
+    let merged_id = match push_b {
+        PushOutcome::AutoMerged {
+            merge_commit_id, ..
+        } => merge_commit_id,
+        other => return Err(format!("expected AutoMerged, got {other:?}").into()),
+    };
+
+    let editor_lock_err = alice_client
+        .create_lock(&CreateLockRequest {
+            commit_id: merged_id.clone(),
+            reason: "Should fail RBAC".into(),
+            lock_id: None,
+        })
+        .err();
+    assert!(matches!(editor_lock_err, Some(VaultError::Forbidden(_))));
+
+    let viewer_push_err = ml_client
+        .push(&alice_vault, &case_id, &branch, &alice, false)
+        .err();
+    assert!(matches!(viewer_push_err, Some(VaultError::Forbidden(_))));
+
+    let lock_id = LockId::new("lock_sync_v1")?;
+    let lock = reviewer_client.create_lock(&CreateLockRequest {
+        commit_id: merged_id.clone(),
+        reason: "Reviewer signoff".into(),
+        lock_id: Some(lock_id.clone()),
+    })?;
+    assert_eq!(lock.lock_id, lock_id);
+
+    let release_id = ReleaseId::new("sync-ml-v1")?;
+    let _rel = reviewer_client.create_release(&CreateReleaseRequest {
+        release_id: release_id.clone(),
+        description: "Remote release".into(),
+        lock_ids: vec![lock_id],
+    })?;
+
+    let rel_manifest = ml_client.fetch_release_remote(&ml_cache, &release_id, export_dir.path())?;
+    assert_eq!(rel_manifest.cases.len(), 1);
+    let case_dir = export_dir.path().join(&rel_manifest.cases[0].relative_dir);
+    let manifest_str = std::fs::read_to_string(case_dir.join("manifest.json"))?;
+    let fetch_manifest: med_vault_types::FetchManifest = serde_json::from_str(&manifest_str)?;
+    assert_eq!(fetch_manifest.commit_id, merged_id);
+    for entry in &fetch_manifest.rois {
+        let mask_bytes = std::fs::read(case_dir.join(&entry.file))?;
+        let (mask, _) = read_nifti_mask_bytes(&mask_bytes)?;
+        assert_eq!(mask.count_ones(), entry.voxel_count);
+    }
+
+    let status = ml_client.status()?;
+    assert_eq!(status.locks, 1);
+    assert_eq!(status.releases, 1);
+    assert!(status.audit_chain_valid);
+
+    handle.abort();
+    Ok(())
+}

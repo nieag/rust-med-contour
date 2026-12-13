@@ -9,6 +9,7 @@ members = [
     "crates/med-render",
     "crates/med-vault",
     "crates/med-app",
+    "crates/med-vault-server",
 ]
 exclude = ["apps/desktop/src-tauri"]
 
@@ -26,6 +27,7 @@ med-vault-types = { path = "crates/med-vault-types" }
 med-render = { path = "crates/med-render" }
 med-vault = { path = "crates/med-vault" }
 med-app = { path = "crates/med-app" }
+med-vault-server = { path = "crates/med-vault-server" }
 
 wgpu = "24.0"
 glam = "0.34"

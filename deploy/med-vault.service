@@ -1,0 +1,21 @@
+[Unit]
+Description=med-vault Zero-Cloud Provenance & Sync Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=medvault
+Group=medvault
+Environment=MED_VAULT_DATA_DIR=/var/lib/med-vault
+Environment=MED_VAULT_BIND=0.0.0.0:8080
+EnvironmentFile=-/etc/med-vault/env
+ExecStart=/usr/local/bin/med-vault-server
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/med-vault
+
+[Install]
+WantedBy=multi-user.target
