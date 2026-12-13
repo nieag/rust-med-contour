@@ -1,0 +1,385 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: "Version label for dry-run release build (used when not triggered by a tag)"
+        required: false
+        default: "dev-snapshot"
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  RUST_VERSION: "1.92.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Release Readiness
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release version and verify Cargo.toml alignment
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+            TAG_BASE="${VERSION#v}"
+            TAG_BASE="${TAG_BASE%%-*}"
+            CARGO_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+            if [[ "${TAG_BASE}" != "${CARGO_VER}" ]]; then
+              echo "::error::Tag ${VERSION} base semver (${TAG_BASE}) does not match Cargo.toml workspace.package.version (${CARGO_VER})"
+              exit 1
+            fi
+          else
+            VERSION="${{ inputs.version_label }}"
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Mesa Vulkan software driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run deterministic architecture guardrails
+        run: python3 scripts/guardrails.py
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (workspace)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace --locked
+
+  build-binaries:
+    name: Build CLI & Server (${{ matrix.target }})
+    needs: [verify]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build medcontour and med-vault-server release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin medcontour --bin med-vault-server
+
+      - name: Package release archive (Unix)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE="rust-med-contour-${VERSION}-${TARGET}"
+          mkdir -p "dist/${STAGE}"
+          cp "target/${TARGET}/release/medcontour" "dist/${STAGE}/"
+          cp "target/${TARGET}/release/med-vault-server" "dist/${STAGE}/"
+          if [[ "${TARGET}" == *linux* ]]; then
+            cp "deploy/med-vault.service" "dist/${STAGE}/"
+          fi
+          ARCHIVE="rust-med-contour-${VERSION}-${TARGET}.tar.gz"
+          tar -C dist -czf "dist/${ARCHIVE}" "${STAGE}"
+          (cd dist && python3 -c "import hashlib, sys; p = sys.argv[1]; print(f'{hashlib.sha256(open(p, \"rb\").read()).hexdigest()}  {p}')" "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          rm -rf "dist/${STAGE}"
+
+      - name: Package release archive (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $stage = "rust-med-contour-$env:VERSION-$env:TARGET"
+          New-Item -ItemType Directory -Force -Path "dist/$stage" | Out-Null
+          Copy-Item "target/$env:TARGET/release/medcontour.exe" "dist/$stage/"
+          Copy-Item "target/$env:TARGET/release/med-vault-server.exe" "dist/$stage/"
+          $archive = "$stage.zip"
+          Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$archive" -Force
+          $hash = (Get-FileHash -Path "dist/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archive" | Out-File -FilePath "dist/$archive.sha256" -Encoding ascii -NoNewline
+          Add-Content -Path "dist/$archive.sha256" -Value "`n" -NoNewline
+          Remove-Item -Recurse -Force "dist/$stage"
+
+      - name: Upload binary release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-bin-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+
+  build-web-bundle:
+    name: Build Web & WASM Bundle
+    needs: [verify]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm-release
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@wasm-pack
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Build med-wasm WebAssembly package (release)
+        run: wasm-pack build crates/med-wasm --release --target web --out-dir ../../apps/web/src/wasm-pkg
+
+      - name: Install, lint, typecheck & build web UI
+        run: |
+          npm --prefix apps/web ci
+          npm --prefix apps/web run lint
+          npm --prefix apps/web run typecheck
+          npm --prefix apps/web run build
+
+      - name: Upload raw web dist for desktop builds
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-web-dist
+          path: apps/web/dist
+          retention-days: 1
+
+      - name: Package web bundle archive
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-web
+          ARCHIVE="medcontour-web-${VERSION}.tar.gz"
+          tar -C apps/web/dist -czf "dist-web/${ARCHIVE}" .
+          (cd dist-web && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+
+      - name: Upload web release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-web
+          path: |
+            dist-web/*.tar.gz
+            dist-web/*.sha256
+
+  build-desktop:
+    name: Build Tauri Desktop (${{ matrix.target }})
+    needs: [verify, build-web-bundle]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built web dist
+        uses: actions/download-artifact@v4
+        with:
+          name: release-web-dist
+          path: apps/web/dist
+
+      - name: Install Tauri Linux system dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libgtk-3-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies (desktop)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-${{ matrix.target }}
+          workspaces: "apps/desktop/src-tauri -> apps/desktop/src-tauri/target"
+
+      - name: Build Tauri desktop release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Package desktop archive (Unix)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE="med-desktop-${VERSION}-${TARGET}"
+          mkdir -p "dist-desktop/${STAGE}"
+          cp "apps/desktop/src-tauri/target/${TARGET}/release/med-desktop" "dist-desktop/${STAGE}/"
+          ARCHIVE="${STAGE}.tar.gz"
+          tar -C dist-desktop -czf "dist-desktop/${ARCHIVE}" "${STAGE}"
+          (cd dist-desktop && python3 -c "import hashlib, sys; p = sys.argv[1]; print(f'{hashlib.sha256(open(p, \"rb\").read()).hexdigest()}  {p}')" "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          rm -rf "dist-desktop/${STAGE}"
+
+      - name: Package desktop archive (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $stage = "med-desktop-$env:VERSION-$env:TARGET"
+          New-Item -ItemType Directory -Force -Path "dist-desktop/$stage" | Out-Null
+          Copy-Item "apps/desktop/src-tauri/target/$env:TARGET/release/med-desktop.exe" "dist-desktop/$stage/"
+          $archive = "$stage.zip"
+          Compress-Archive -Path "dist-desktop/$stage" -DestinationPath "dist-desktop/$archive" -Force
+          $hash = (Get-FileHash -Path "dist-desktop/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archive" | Out-File -FilePath "dist-desktop/$archive.sha256" -Encoding ascii -NoNewline
+          Add-Content -Path "dist-desktop/$archive.sha256" -Value "`n" -NoNewline
+          Remove-Item -Recurse -Force "dist-desktop/$stage"
+
+      - name: Upload desktop release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-desktop-${{ matrix.target }}
+          path: |
+            dist-desktop/*.tar.gz
+            dist-desktop/*.zip
+            dist-desktop/*.sha256
+
+  publish-container:
+    name: Publish Container Image (GHCR)
+    needs: [verify]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/med-vault-server
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+
+      - name: Build and push med-vault-server image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [verify, build-binaries, build-web-bundle, build-desktop]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-asset-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Consolidate SHA256 checksums
+        run: |
+          set -euo pipefail
+          cd release-assets
+          cat *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          rm -f *.sha256
+          ls -la
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
