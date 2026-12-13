@@ -3,6 +3,7 @@ import type { EngineTransport } from "./transport";
 import { WasmTransport } from "./wasmTransport";
 
 export type { EngineTransport } from "./transport";
+export { VaultHttpClient, bytesToBase64 } from "./vaultClient";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;

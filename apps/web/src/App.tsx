@@ -1,12 +1,16 @@
+import { useState } from "react";
 import { QuadViewport } from "./features/QuadViewport";
 import { RoiPanel } from "./features/RoiPanel";
 import { StatusBar } from "./features/StatusBar";
 import { ToolPalette } from "./features/ToolPalette";
 import { TopBar } from "./features/TopBar";
-import { useWorkbench } from "./framework";
+import { VaultPanel } from "./features/VaultPanel";
+import { useVault, useWorkbench } from "./framework";
 
 export function App() {
   const wb = useWorkbench();
+  const vault = useVault(wb);
+  const [rightTab, setRightTab] = useState<"rois" | "vault">("rois");
   const selectedRoi = wb.session?.rois.find((r) => r.id === wb.selectedRoiId) ?? null;
   const otherRois = wb.session?.rois.filter((r) => r.id !== wb.selectedRoiId) ?? [];
 
@@ -44,12 +48,34 @@ export function App() {
           onCommand={wb.dispatch}
         />
 
-        <RoiPanel
-          rois={wb.session?.rois ?? []}
-          selectedId={wb.selectedRoiId}
-          onSelect={wb.setSelectedRoiId}
-          onCommand={wb.dispatch}
-        />
+        <div className="right-column">
+          <div className="sidebar-tabs">
+            <button
+              type="button"
+              className={`tab-btn ${rightTab === "rois" ? "tab-btn-active" : ""}`}
+              onClick={() => setRightTab("rois")}
+            >
+              Structures ({wb.session?.rois.length ?? 0})
+            </button>
+            <button
+              type="button"
+              className={`tab-btn ${rightTab === "vault" ? "tab-btn-active" : ""}`}
+              onClick={() => setRightTab("vault")}
+            >
+              Vault {vault.connected ? `(${vault.commits.length})` : ""}
+            </button>
+          </div>
+          {rightTab === "rois" ? (
+            <RoiPanel
+              rois={wb.session?.rois ?? []}
+              selectedId={wb.selectedRoiId}
+              onSelect={wb.setSelectedRoiId}
+              onCommand={wb.dispatch}
+            />
+          ) : (
+            <VaultPanel vault={vault} />
+          )}
+        </div>
       </main>
 
       <StatusBar transport={wb.transport} session={wb.session} statusMsg={wb.statusMsg} />

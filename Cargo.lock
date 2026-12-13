@@ -1649,6 +1649,7 @@ dependencies = [
  "med-vault-types",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1706,6 +1707,7 @@ name = "med-vault-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "clap",
  "med-cas",
  "med-core",
@@ -1713,6 +1715,7 @@ dependencies = [
  "med-roi",
  "med-vault",
  "med-vault-types",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",

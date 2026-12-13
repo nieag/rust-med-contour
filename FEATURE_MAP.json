@@ -93,7 +93,10 @@
       "crates": ["med-vault-types", "med-vault", "med-mcp", "med-cli"],
       "commands": [],
       "mcp_tools": ["vault_commit_session", "vault_lock_commit", "vault_fetch_lock", "vault_status"],
-      "ui_files": [],
+      "ui_files": [
+        "apps/web/src/features/VaultPanel.tsx",
+        "apps/web/src/framework/useVault.ts"
+      ],
       "qa_checks": [
         "multi_backend_commit_and_checkout",
         "lockdown_worm_and_raster_pinning",
@@ -106,7 +109,10 @@
       "crates": ["med-vault-server", "med-vault", "med-cli"],
       "commands": [],
       "mcp_tools": [],
-      "ui_files": [],
+      "ui_files": [
+        "apps/web/src/engine/vaultClient.ts",
+        "apps/web/src/features/VaultPanel.tsx"
+      ],
       "qa_checks": ["offline_sync_and_disjoint_merge"]
     }
   }

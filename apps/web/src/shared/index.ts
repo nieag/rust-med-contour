@@ -15,3 +15,16 @@ export type {
   VolumeSummary,
   WindowLevel,
 } from "./types";
+
+export type {
+  VaultBranch,
+  VaultCase,
+  VaultCommit,
+  VaultCommitRoi,
+  VaultConnectionConfig,
+  VaultLock,
+  VaultLockRoiPin,
+  VaultRelease,
+  VaultStatus,
+  VaultUploadCommitRequest,
+} from "./vaultTypes";
