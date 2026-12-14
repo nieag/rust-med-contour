@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -102,6 +103,7 @@ fn collect_rust_source_files(root: &Path) -> Result<Vec<PathBuf>, String> {
         }
     }
     collect_rs_recursive(&root.join("apps/desktop/src-tauri/src"), &mut files)?;
+    collect_rs_recursive(&root.join("apps/egui/src"), &mut files)?;
     files.sort();
     Ok(files)
 }
@@ -468,6 +470,9 @@ fn check_feature_map(root: &Path) -> Vec<String> {
         "ui_files",
         "qa_checks",
     ];
+    let valid_commands = fs::read_to_string(root.join("crates/med-app/src/command.rs"))
+        .ok()
+        .and_then(|src| parse_rust_enum_wire_tags(&src, "EditCommand").ok());
     let mut mapped_ui_files: Vec<String> = Vec::new();
     let mut mapped_crates: Vec<String> = Vec::new();
     for (fname, entry_val) in features {
@@ -496,6 +501,19 @@ fn check_feature_map(root: &Path) -> Vec<String> {
                     } else {
                         mapped_crates.push(cname.to_string());
                     }
+                }
+            }
+        }
+        if let Some(ref cmd_set) = valid_commands
+            && let Some(cmds) = entry.get("commands").and_then(Value::as_array)
+        {
+            for cmd_val in cmds {
+                if let Some(cmd_name) = cmd_val.as_str()
+                    && !cmd_set.contains(cmd_name)
+                {
+                    errors.push(format!(
+                        "FEATURE_MAP.json '{fname}' references unknown EditCommand: {cmd_name}"
+                    ));
                 }
             }
         }
@@ -618,11 +636,356 @@ fn check_js_workspace_dag(root: &Path) -> Vec<String> {
     errors
 }
 
-/// Executes all architecture, JS workspace DAG, hygiene, markdown, and feature-map guardrails.
+/// Converts a `PascalCase` Rust enum variant name into `snake_case`.
+fn pascal_to_snake_case(ident: &str) -> String {
+    let mut out = String::with_capacity(ident.len() + 4);
+    for (idx, ch) in ident.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if idx > 0 {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn extract_serde_rename(attr_body: &str) -> Option<String> {
+    if !attr_body.contains("serde") {
+        return None;
+    }
+    let idx = attr_body.find("rename")?;
+    let after = &attr_body[idx + "rename".len()..];
+    let trimmed = after.trim_start();
+    let after_eq = trimmed.strip_prefix('=')?.trim_start();
+    let inner = after_eq.strip_prefix('"')?;
+    let end = inner.find('"')?;
+    Some(inner[..end].to_string())
+}
+
+/// Extracts serialized `snake_case` / `#[serde(rename = "...")]` wire tags from a Rust `enum`.
+pub fn parse_rust_enum_wire_tags(src: &str, enum_name: &str) -> Result<BTreeSet<String>, String> {
+    let needle = format!("enum {enum_name}");
+    let start_pos = src
+        .find(&needle)
+        .ok_or_else(|| format!("missing Rust enum {enum_name}"))?;
+    let after_header = &src[start_pos + needle.len()..];
+    let brace_offset = after_header
+        .find('{')
+        .ok_or_else(|| format!("missing body for Rust enum {enum_name}"))?;
+    let body = &after_header.as_bytes()[brace_offset + 1..];
+
+    let mut tags = BTreeSet::new();
+    let mut i = 0usize;
+    let n = body.len();
+    let mut brace_depth = 1usize;
+    let mut paren_depth = 0usize;
+    let mut expecting_variant = true;
+    let mut pending_rename: Option<String> = None;
+
+    while i < n && brace_depth > 0 {
+        let ch = body[i];
+        if ch == b'"' {
+            i += 1;
+            while i < n {
+                if body[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if body[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'/' && i + 1 < n && body[i + 1] == b'/' {
+            while i < n && body[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'#' && i + 1 < n && body[i + 1] == b'[' && brace_depth == 1 && paren_depth == 0 {
+            let attr_start = i + 2;
+            let mut j = attr_start;
+            let mut bdepth = 1usize;
+            while j < n && bdepth > 0 {
+                if body[j] == b'[' {
+                    bdepth += 1;
+                } else if body[j] == b']' {
+                    bdepth -= 1;
+                }
+                j += 1;
+            }
+            let attr_str =
+                std::str::from_utf8(&body[attr_start..j.saturating_sub(1)]).unwrap_or("");
+            if let Some(renamed) = extract_serde_rename(attr_str) {
+                pending_rename = Some(renamed);
+            }
+            i = j;
+            continue;
+        }
+        if ch == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if ch == b'}' {
+            brace_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if ch == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if ch == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if brace_depth == 1 && paren_depth == 0 {
+            if ch == b',' {
+                expecting_variant = true;
+                pending_rename = None;
+                i += 1;
+                continue;
+            }
+            if expecting_variant && (ch.is_ascii_alphabetic() || ch == b'_') {
+                let start = i;
+                while i < n && (body[i].is_ascii_alphanumeric() || body[i] == b'_') {
+                    i += 1;
+                }
+                let ident = std::str::from_utf8(&body[start..i]).unwrap_or("");
+                let wire = pending_rename
+                    .take()
+                    .unwrap_or_else(|| pascal_to_snake_case(ident));
+                tags.insert(wire);
+                expecting_variant = false;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    Ok(tags)
+}
+
+/// Extracts discriminated `type: "..."` tags (or string literal members) from a TypeScript `export type`.
+pub fn parse_ts_union_tags(
+    src: &str,
+    type_name: &str,
+    tagged: bool,
+) -> Result<BTreeSet<String>, String> {
+    let needle = format!("export type {type_name}");
+    let start_pos = src
+        .find(&needle)
+        .ok_or_else(|| format!("missing TS type {type_name}"))?;
+    let after_name = &src[start_pos + needle.len()..];
+    let eq_offset = after_name
+        .find('=')
+        .ok_or_else(|| format!("missing '=' for TS type {type_name}"))?;
+    let body = &after_name.as_bytes()[eq_offset + 1..];
+
+    let mut tags = BTreeSet::new();
+    let mut i = 0usize;
+    let n = body.len();
+    let mut brace_depth = 0usize;
+
+    while i < n {
+        let ch = body[i];
+        if ch == b';' && brace_depth == 0 {
+            break;
+        }
+        if ch == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if ch == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if !tagged && brace_depth == 0 && ch == b'"' {
+            let start = i + 1;
+            i += 1;
+            while i < n && body[i] != b'"' {
+                i += 1;
+            }
+            let lit = std::str::from_utf8(&body[start..i]).unwrap_or("");
+            if !lit.is_empty() {
+                tags.insert(lit.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if tagged && brace_depth == 1 && body[i..].starts_with(b"type:") {
+            let prev_ok = i == 0 || !body[i - 1].is_ascii_alphanumeric() && body[i - 1] != b'_';
+            if prev_ok {
+                let mut j = i + "type:".len();
+                while j < n && body[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < n && body[j] == b'"' {
+                    let start = j + 1;
+                    j += 1;
+                    while j < n && body[j] != b'"' {
+                        j += 1;
+                    }
+                    let tag = std::str::from_utf8(&body[start..j]).unwrap_or("");
+                    if !tag.is_empty() {
+                        tags.insert(tag.to_string());
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        if ch == b'"' {
+            i += 1;
+            while i < n {
+                if body[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if body[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    Ok(tags)
+}
+
+/// Compares two wire-tag sets and records drift errors for missing or unexpected tags.
+pub fn compare_protocol_tag_sets(
+    label: &str,
+    rust_label: &str,
+    rust_tags: &BTreeSet<String>,
+    other_label: &str,
+    other_tags: &BTreeSet<String>,
+    errors: &mut Vec<String>,
+) {
+    let missing_in_other: Vec<&str> = rust_tags
+        .difference(other_tags)
+        .map(String::as_str)
+        .collect();
+    let extra_in_other: Vec<&str> = other_tags
+        .difference(rust_tags)
+        .map(String::as_str)
+        .collect();
+    if !missing_in_other.is_empty() {
+        errors.push(format!(
+            "Protocol drift [{label}]: {other_label} missing tags from {rust_label}: {missing_in_other:?}"
+        ));
+    }
+    if !extra_in_other.is_empty() {
+        errors.push(format!(
+            "Protocol drift [{label}]: {other_label} has extra tags not in {rust_label}: {extra_in_other:?}"
+        ));
+    }
+}
+
+fn check_protocol_contracts(root: &Path) -> Vec<String> {
+    let mut errors = Vec::new();
+
+    let read_pair = |rel: &str, errs: &mut Vec<String>| -> Option<String> {
+        match fs::read_to_string(root.join(rel)) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                errs.push(format!("failed reading {rel}: {e}"));
+                None
+            }
+        }
+    };
+
+    let Some(cmd_rs) = read_pair("crates/med-app/src/command.rs", &mut errors) else {
+        return errors;
+    };
+    let Some(ws_rs) = read_pair("crates/med-vault-types/src/ws.rs", &mut errors) else {
+        return errors;
+    };
+    let Some(phantom_rs) = read_pair("crates/med-io/src/phantom.rs", &mut errors) else {
+        return errors;
+    };
+    let Some(sync_rs) = read_pair("crates/med-vault-types/src/sync.rs", &mut errors) else {
+        return errors;
+    };
+    let Some(editor_ts) = read_pair("packages/med-protocol/src/editor.ts", &mut errors) else {
+        return errors;
+    };
+    let Some(vault_ts) = read_pair("packages/med-protocol/src/vault.ts", &mut errors) else {
+        return errors;
+    };
+
+    let checks = [
+        (
+            "EditCommand",
+            "med-app::EditCommand",
+            parse_rust_enum_wire_tags(&cmd_rs, "EditCommand"),
+            "med-protocol::EditCommand",
+            parse_ts_union_tags(&editor_ts, "EditCommand", true),
+        ),
+        (
+            "ClientWsMessage",
+            "med-vault-types::ClientWsMessage",
+            parse_rust_enum_wire_tags(&ws_rs, "ClientWsMessage"),
+            "med-protocol::ClientWsMessage",
+            parse_ts_union_tags(&vault_ts, "ClientWsMessage", true),
+        ),
+        (
+            "ServerWsMessage",
+            "med-vault-types::ServerWsMessage",
+            parse_rust_enum_wire_tags(&ws_rs, "ServerWsMessage"),
+            "med-protocol::ServerWsMessage",
+            parse_ts_union_tags(&vault_ts, "ServerWsMessage", true),
+        ),
+        (
+            "PhantomKind(TS)",
+            "med-io::PhantomKind",
+            parse_rust_enum_wire_tags(&phantom_rs, "PhantomKind"),
+            "med-protocol::PhantomKind",
+            parse_ts_union_tags(&editor_ts, "PhantomKind", false),
+        ),
+        (
+            "PhantomPreset(Vault)",
+            "med-io::PhantomKind",
+            parse_rust_enum_wire_tags(&phantom_rs, "PhantomKind"),
+            "med-vault-types::PhantomPreset",
+            parse_rust_enum_wire_tags(&sync_rs, "PhantomPreset"),
+        ),
+    ];
+
+    for (label, lhs_name, lhs_res, rhs_name, rhs_res) in checks {
+        match (lhs_res, rhs_res) {
+            (Ok(lhs), Ok(rhs)) => {
+                compare_protocol_tag_sets(label, lhs_name, &lhs, rhs_name, &rhs, &mut errors);
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                errors.push(format!("Protocol contract parse error [{label}]: {e}"));
+            }
+        }
+    }
+
+    errors
+}
+
+/// Executes all architecture, JS workspace DAG, protocol contract, hygiene, markdown, and feature-map guardrails.
 pub fn run(root: &Path) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     errors.extend(check_cargo_dag(root));
     errors.extend(check_js_workspace_dag(root));
+    errors.extend(check_protocol_contracts(root));
     errors.extend(check_rust_hygiene(root));
     errors.extend(check_markdown_allowlist(root));
     errors.extend(check_feature_map(root));
@@ -637,7 +1000,10 @@ pub fn run(root: &Path) -> Result<(), Vec<String>> {
 mod tests {
     use serde_json::json;
 
-    use super::{scan_rust_comments_and_allows, validate_js_package_manifest};
+    use super::{
+        compare_protocol_tag_sets, parse_rust_enum_wire_tags, parse_ts_union_tags,
+        scan_rust_comments_and_allows, validate_js_package_manifest,
+    };
 
     #[test]
     fn scanner_allows_doc_comments_strings_chars_and_lifetimes() {
@@ -686,5 +1052,39 @@ fn demo<'a>(x: &'a str) -> char {
         let proto_errs =
             validate_js_package_manifest("packages/med-protocol/package.json", &bad_proto);
         assert_eq!(proto_errs.len(), 1, "got errors: {proto_errs:?}");
+    }
+
+    #[test]
+    fn protocol_contract_parsers_detect_drift() {
+        let rust_src = r#"
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DemoMsg {
+    Auth { token: String },
+    #[serde(rename = "paint_brush_3d")]
+    PaintBrush3D { radius: f64 },
+    Ping,
+}
+"#;
+        let ts_match = r#"
+export type DemoMsg =
+  | { type: "auth"; token: string }
+  | { type: "paint_brush_3d"; radius: number }
+  | { type: "ping" };
+"#;
+        let ts_drift = r#"
+export type DemoMsg =
+  | { type: "auth"; token: string }
+  | { type: "extra_cmd" };
+"#;
+        let rust_tags = parse_rust_enum_wire_tags(rust_src, "DemoMsg").unwrap_or_default();
+        let ts_ok_tags = parse_ts_union_tags(ts_match, "DemoMsg", true).unwrap_or_default();
+        let mut errs = Vec::new();
+        compare_protocol_tag_sets("Demo", "rust", &rust_tags, "ts", &ts_ok_tags, &mut errs);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+
+        let ts_bad_tags = parse_ts_union_tags(ts_drift, "DemoMsg", true).unwrap_or_default();
+        compare_protocol_tag_sets("Demo", "rust", &rust_tags, "ts", &ts_bad_tags, &mut errs);
+        assert_eq!(errs.len(), 2, "expected missing + extra drift: {errs:?}");
     }
 }

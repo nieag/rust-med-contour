@@ -1,6 +1,6 @@
 # Backend Design Note: Contouring Projects, Per-Structure Gates, Sentinels, POIs & Active Learning
 
-This design note extends the zero-cloud Rust backend (`med-cas`, `med-vault-types`, `med-vault`, `med-vault-server`) and the `apps/web` **Data Vault Hub**, adhering to the layered crate DAG ([ARCHITECTURE.md](../ARCHITECTURE.md)) and Poteto engineering principles ([AGENTS.md](../AGENTS.md)).
+This design note extends the zero-cloud Rust backend (`med-cas`, `med-vault-types`, `med-vault`, `med-vault-server`) and the `apps/hub` **Data Vault Hub** + `apps/editor` **Editor** (backed by `packages/med-protocol`), adhering to the layered crate DAG ([ARCHITECTURE.md](../ARCHITECTURE.md)) and Poteto engineering principles ([AGENTS.md](../AGENTS.md)).
 
 ---
 
@@ -38,7 +38,7 @@ flowchart LR
 
 ### 2.1 Domain Model (`med-vault-types`)
 
-All project and gate DTOs belong in Layer 2 (`crates/med-vault-types`) so they stay WASM-safe and shared across `med-vault`, `med-vault-server`, `med-cli`, `med-mcp`, and `apps/web`:
+All project and gate DTOs belong in Layer 2 (`crates/med-vault-types`) so they stay WASM-safe and shared across `med-vault`, `med-vault-server`, `med-cli`, `med-mcp`, and `packages/med-protocol` (`apps/hub` + `apps/editor`):
 
 ```rust
 pub struct ProjectId(String);
@@ -237,7 +237,7 @@ pub struct PoiStructure {
 | **L3** | `med-render` | Render POIs across all 4 viewports: crisp diamond/crosshair reticle on Axial/Coronal/Sagittal (solid on-slice, dashed with `↑+N` / `↓-N` depth delta off-slice) plus a 3D pin in the Mesh viewport. |
 | **L3** | `med-vault` | Store POIs in `RoiSetSnapshot` v2, index in `commit_pois` / `lock_pois` SQLite tables for Hub search, Merkle-hash exact `f64` LPS coords in locks, and export `pois.json` + entries in `fetch_manifest.json` with both exact sub-millimeter `lps_mm` and nearest `ijk`. |
 | **L4** | `med-app` | Undoable `EditCommand`s (`CreatePoi`, `PlacePoi`, `MovePoi`, `DeletePoi`, `SetPoiVisibility`, `SetStructurePresence`) + project presence validation. |
-| **L6** | `apps/web` | **POI placement tool** in `ToolPalette`, unified Structures panel with ROI/POI badges & presence sentinels, and automatic WebSocket live collaboration sync. |
+| **L6** | `apps/editor` | **POI placement tool** in `features/tools`, unified Structures panel with ROI/POI badges & presence sentinels in `features/structures`, and automatic WebSocket live collaboration sync. |
 
 ---
 
@@ -468,7 +468,7 @@ CREATE TABLE IF NOT EXISTS correction_metrics (
   - Broadcast `ServerWsMessage::GateTransitioned` and `ServerWsMessage::RoundUpdated` on WebSocket rooms.
   - Extend `/v1/sync/negotiate` and `/v1/sync/push` so local-first clients sync projects, splits, and append-only `GateEvent` records.
 
-### 6.3 Vault Hub & Editor UX (`apps/web`)
+### 6.3 Vault Hub (`apps/hub`) & Editor (`apps/editor`) UX
 
 - **Hub -> `Projects` tab:** Filterable matrix (rows = cases, columns = required ROI/POI cells showing presence badge + current gate pill + owner/timestamp; filters for *My Specs*, *Needs Drawing*, *Ready for My Review*, *Stale After Edit*, *Absent Sentinels*).
 - **Hub -> `Active Learning` tab:** Model runs table, pool acquisition rank queue (**Start Next Top-K Case**), uncertainty heatmap toggle, and **AL Convergence Curve** across rounds.
@@ -481,8 +481,8 @@ CREATE TABLE IF NOT EXISTS correction_metrics (
 | Phase | Vertical Slice | Key Verification & Guardrails |
 | :--- | :--- | :--- |
 | **Phase 1** | `StructurePresence`, `AbsenceReason`, `PoiKind`, `PoiStructure` in `med-roi`; DICOM RTSTRUCT `POINT` + sentinel round-trip in `med-io`. | `proptest` verifying POI LPS round-trip precision (`< 1e-4 mm`) through RTSTRUCT and backward-compatible `RoiSetSnapshot` serde. |
-| **Phase 2** | `EditCommand` POI/absence commands in `med-app`; 2D/3D POI rendering + uncertainty overlay in `med-render`; POI tool & absence UI in `apps/web`. | Visual QA snapshot in `med-cli qa`; undo/redo `proptest` across `PlacePoi`, `MovePoi`, and `SetStructurePresence`. |
+| **Phase 2** | `EditCommand` POI/absence commands in `med-app`; 2D/3D POI rendering + uncertainty overlay in `med-render`; POI tool & absence UI in `apps/editor`. | Visual QA snapshot in `med-cli qa`; undo/redo `proptest` across `PlacePoi`, `MovePoi`, and `SetStructurePresence`. |
 | **Phase 3** | Project, structure spec, gate event engine (per-structure content-hash staleness & 4-eyes), `commit_pois`/`lock_pois`, and manifest export in `med-vault-types` + `med-vault`. | SQLite trigger abort probes on `project_gate_events`; `proptest` state-machine tests for independent per-spec gate staleness and 4-eyes rules; extended `med-cli vault qa`. |
 | **Phase 4** | `/v1/projects/*` routes, `/v1/hub` extensions, WS `GateTransitioned`, and project/gate sync in `med-vault-server`. | End-to-end integration tests for multi-reviewer parallel sign-off, cross-spec non-staleness, RBAC, and auto-WORM lock. |
-| **Phase 5** | Hub **Projects** matrix + Editor **Per-Structure Checklist & Gate Sign-Off** panel in `apps/web` + `FEATURE_MAP.json`. | ESLint zone checks, `tsc --noEmit`, Vite build, `cargo run -p xtask -- guardrails`, and `./scripts/check-architecture.sh`. |
+| **Phase 5** | Hub **Projects** matrix (`apps/hub/src/features/projects/`) + Editor **Per-Structure Checklist & Gate Sign-Off** panel (`apps/editor/src/features/checklist/`) + `FEATURE_MAP.json`. | ESLint zone checks, `tsc --noEmit`, Vite build, `cargo run -p xtask -- guardrails`, and `./scripts/check-architecture.sh`. |
 | **Phase 6** | **Active Learning Loop:** `DatasetSplit`, `model_runs`, `pred/{model_run_id}` ingestion, `active_learning_rounds`, `correction_metrics` (Dice/HD95/POI mm), cumulative round releases, and Hub AL dashboard. | Property tests guaranteeing `Test`/`Holdout` split non-leakage, deterministic correction-metric computation, and reproducible `med-cli vault fetch --release` round bundles. |

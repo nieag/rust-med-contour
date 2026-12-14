@@ -52,7 +52,7 @@ Layer 2:
 
 ## Deterministic Guardrails & Verification
 
-- `crates/xtask` (`cargo run -p xtask -- guardrails`) enforces Cargo DAG layers, JS workspace DAG layers, zero `#[allow(...)]`, zero implementation comments, markdown allowlist (`ARCHITECTURE.md`, `AGENTS.md`, `README.md`, `docs/BACKEND_DESIGN.md`), zero wildcard `pub use *`, and forward + reverse `FEATURE_MAP.json` coverage.
+- `crates/xtask` (`cargo run -p xtask -- guardrails`) enforces Cargo DAG layers, JS workspace DAG layers, Rust ↔ TS wire-tag protocol contracts (`EditCommand`, `ClientWsMessage`, `ServerWsMessage`, `PhantomKind`/`PhantomPreset`), zero `#[allow(...)]`, zero implementation comments (across `crates/`, `apps/desktop/`, and `apps/egui/`), markdown allowlist (`ARCHITECTURE.md`, `AGENTS.md`, `README.md`, `docs/BACKEND_DESIGN.md`, `docs/WORKBENCH_DESIGN.md`), zero wildcard `pub use *`, and forward + reverse `FEATURE_MAP.json` coverage.
 - Root `eslint.config.mjs` bans `useEffect` and timers outside `src/framework/`, bans `@medcontour/editor-engine` / `wasm-pkg` / `@tauri-apps/*` outside `packages/med-editor-engine` and `apps/editor/src/framework/`, bans cross-feature imports, bans `export *`, and bans comments/`eslint-disable`/`any`.
 - `proptest` suites in `med-core`, `med-roi`, and `med-app` verify affine round-trips, boolean laws, multi-backend state-machine invariants, and undo/redo/IO round-trips; Node TS tests verify `med-protocol` and `med-vault-client`.
 
