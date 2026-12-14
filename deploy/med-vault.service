@@ -9,6 +9,7 @@ User=medvault
 Group=medvault
 Environment=MED_VAULT_DATA_DIR=/var/lib/med-vault
 Environment=MED_VAULT_BIND=0.0.0.0:8080
+Environment=MED_VAULT_HUB_DIR=/usr/share/med-vault/hub
 EnvironmentFile=-/etc/med-vault/env
 ExecStart=/usr/local/bin/med-vault-server
 Restart=on-failure

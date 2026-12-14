@@ -5,8 +5,9 @@ apps/desktop/src-tauri/gen/
 
 # Node / Web
 node_modules/
-apps/web/dist/
-apps/web/src/wasm-pkg/
+apps/hub/dist/
+apps/editor/dist/
+packages/med-editor-engine/src/wasm-pkg/
 *.tsbuildinfo
 
 # QA / generated artifacts

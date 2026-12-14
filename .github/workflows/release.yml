@@ -184,34 +184,37 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: apps/web/package-lock.json
+          cache-dependency-path: package-lock.json
 
       - name: Build med-wasm WebAssembly package (release)
-        run: wasm-pack build crates/med-wasm --release --target web --out-dir ../../apps/web/src/wasm-pkg
+        run: wasm-pack build crates/med-wasm --release --target web --out-dir ../../packages/med-editor-engine/src/wasm-pkg
 
-      - name: Install, lint, typecheck & build web UI
+      - name: Install, test, lint, typecheck & build JS/TS workspace
         run: |
-          npm --prefix apps/web ci
-          npm --prefix apps/web run lint
-          npm --prefix apps/web run typecheck
-          npm --prefix apps/web run build
+          npm ci
+          npm run test
+          npm run lint
+          npm run typecheck
+          npm run build
 
-      - name: Upload raw web dist for desktop builds
+      - name: Upload raw editor dist for desktop builds
         uses: actions/upload-artifact@v4
         with:
-          name: release-web-dist
-          path: apps/web/dist
+          name: release-editor-dist
+          path: apps/editor/dist
           retention-days: 1
 
-      - name: Package web bundle archive
+      - name: Package web bundle archives (Hub + Editor)
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p dist-web
-          ARCHIVE="medcontour-web-${VERSION}.tar.gz"
-          tar -C apps/web/dist -czf "dist-web/${ARCHIVE}" .
-          (cd dist-web && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          HUB_ARCHIVE="medcontour-hub-${VERSION}.tar.gz"
+          EDITOR_ARCHIVE="medcontour-editor-${VERSION}.tar.gz"
+          tar -C apps/hub/dist -czf "dist-web/${HUB_ARCHIVE}" .
+          tar -C apps/editor/dist -czf "dist-web/${EDITOR_ARCHIVE}" .
+          (cd dist-web && sha256sum "${HUB_ARCHIVE}" > "${HUB_ARCHIVE}.sha256" && sha256sum "${EDITOR_ARCHIVE}" > "${EDITOR_ARCHIVE}.sha256")
 
       - name: Upload web release asset
         uses: actions/upload-artifact@v4
@@ -241,11 +244,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download built web dist
+      - name: Download built editor dist
         uses: actions/download-artifact@v4
         with:
-          name: release-web-dist
-          path: apps/web/dist
+          name: release-editor-dist
+          path: apps/editor/dist
 
       - name: Install Tauri Linux system dependencies
         if: matrix.os == 'ubuntu-latest'

@@ -21,10 +21,11 @@ pub use model::{
     compute_release_merkle_root,
 };
 pub use sync::{
-    CommitDetailResponse, CreateLockRequest, CreateReleaseRequest, CreateTokenRequest,
-    CreateTokenResponse, HubCaseEntry, HubCatalogResponse, HubRoomSnapshot,
-    SyncMissingBlobsRequest, SyncMissingBlobsResponse, SyncNegotiateRequest, SyncNegotiateResponse,
-    SyncPushRequest, SyncPushResponse, SyncPushStatus, UploadCommitRequest, VaultStatus,
+    CommitDetailResponse, CreateLockRequest, CreatePhantomCaseRequest, CreateReleaseRequest,
+    CreateTokenRequest, CreateTokenResponse, HubCaseEntry, HubCatalogResponse, HubRoomSnapshot,
+    PhantomPreset, SyncMissingBlobsRequest, SyncMissingBlobsResponse, SyncNegotiateRequest,
+    SyncNegotiateResponse, SyncPushRequest, SyncPushResponse, SyncPushStatus, UploadCommitRequest,
+    VaultStatus,
 };
 pub use ws::{
     ClientWsMessage, CollabCursor, PeerPresence, PendingCommand, ServerWsMessage, SpatialPresence,

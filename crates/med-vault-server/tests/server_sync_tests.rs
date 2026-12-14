@@ -10,8 +10,9 @@ use med_roi::RepresentationKind;
 use med_vault::{CommitInput, PushOutcome, RemoteVaultClient, Vault};
 use med_vault_server::{ServerState, build_router};
 use med_vault_types::{
-    ActorId, BranchName, BranchRef, CaseId, CommitRecord, CreateLockRequest, CreateReleaseRequest,
-    CreateTokenRequest, LockId, LockRecord, ReleaseId, Role, UploadCommitRequest, VaultError,
+    ActorId, BranchName, BranchRef, CaseId, CommitRecord, CreateLockRequest,
+    CreatePhantomCaseRequest, CreateReleaseRequest, CreateTokenRequest, HubCatalogResponse, LockId,
+    LockRecord, PhantomPreset, ReleaseId, Role, UploadCommitRequest, VaultError,
 };
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -347,6 +348,135 @@ fn editor_upload_checkout_lock_and_nifti_download() -> TestResult {
     let labels_vol = read_nifti_bytes(&lock_labels)?;
     assert_eq!(labels_vol.geometry.dims, volume.geometry.dims);
     assert!(labels_vol.voxels.iter().any(|&v| v >= 1.0));
+
+    handle.abort();
+    Ok(())
+}
+
+#[test]
+fn create_phantom_case_endpoint_persists_volume_and_rois() -> TestResult {
+    let rt = tokio::runtime::Runtime::new()?;
+    let server_dir = TempDir::new()?;
+    let server_vault = Arc::new(Vault::open(server_dir.path())?);
+    let admin_token = server_vault
+        .ensure_bootstrap_admin(Some("phantom-admin-tok"))?
+        .ok_or("expected bootstrap token")?;
+    let (base_url, handle) = spawn_test_server(&rt, Arc::clone(&server_vault))?;
+
+    let http = reqwest::blocking::Client::new();
+    let payload = CreatePhantomCaseRequest {
+        branch: BranchName::new("main")?,
+        kind: PhantomPreset::Pelvis,
+        description: Some("API Pelvis Phantom".into()),
+        message: Some("Seeded via server phantom endpoint".into()),
+    };
+    let resp = http
+        .post(format!("{base_url}/v1/cases/phantom-api-01/phantom"))
+        .bearer_auth(&admin_token)
+        .json(&payload)
+        .send()?;
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    let commit: CommitRecord = resp.json()?;
+    assert_eq!(commit.case_id.as_str(), "phantom-api-01");
+    assert!(!commit.rois.is_empty());
+
+    let hub: HubCatalogResponse = http
+        .get(format!("{base_url}/v1/hub"))
+        .bearer_auth(&admin_token)
+        .send()?
+        .json()?;
+    assert_eq!(hub.cases.len(), 1);
+    assert_eq!(hub.cases[0].case.case_id.as_str(), "phantom-api-01");
+    assert_eq!(hub.cases[0].case.description, "API Pelvis Phantom");
+
+    let nifti_bytes = http
+        .get(format!("{base_url}/v1/commits/{}/nifti", commit.commit_id))
+        .bearer_auth(&admin_token)
+        .send()?
+        .bytes()?;
+    let vol = read_nifti_bytes(&nifti_bytes)?;
+    assert_eq!(vol.geometry.dims, [128, 128, 64]);
+
+    let rt_bytes = http
+        .get(format!(
+            "{base_url}/v1/commits/{}/rtstruct",
+            commit.commit_id
+        ))
+        .bearer_auth(&admin_token)
+        .send()?
+        .bytes()?;
+    let rois = read_rtstruct_bytes(&rt_bytes, &vol.geometry)?;
+    assert_eq!(rois.rois.len(), commit.rois.len());
+
+    handle.abort();
+    Ok(())
+}
+
+#[test]
+fn static_hub_serves_index_assets_spa_fallback_and_blocks_traversal() -> TestResult {
+    let rt = tokio::runtime::Runtime::new()?;
+    let server_dir = TempDir::new()?;
+    let hub_dir = TempDir::new()?;
+    std::fs::create_dir_all(hub_dir.path().join("assets"))?;
+    std::fs::write(
+        hub_dir.path().join("index.html"),
+        "<!doctype html><html><body>Hub Root</body></html>",
+    )?;
+    std::fs::write(hub_dir.path().join("assets/app.js"), "console.log('hub');")?;
+
+    let server_vault = Arc::new(Vault::open(server_dir.path())?);
+    let state = ServerState::new(server_vault).with_hub_dir(Some(hub_dir.path().to_path_buf()));
+    let (base_url, handle) = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let app = build_router(state);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok::<_, std::io::Error>((format!("http://{addr}"), handle))
+    })?;
+
+    let http = reqwest::blocking::Client::new();
+
+    let root_resp = http.get(format!("{base_url}/")).send()?;
+    assert_eq!(root_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        root_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    assert!(root_resp.text()?.contains("Hub Root"));
+
+    let asset_resp = http.get(format!("{base_url}/assets/app.js")).send()?;
+    assert_eq!(asset_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        asset_resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=31536000, immutable")
+    );
+    assert_eq!(asset_resp.text()?, "console.log('hub');");
+
+    let spa_resp = http.get(format!("{base_url}/cases/pelvis-01")).send()?;
+    assert_eq!(spa_resp.status(), reqwest::StatusCode::OK);
+    assert!(spa_resp.text()?.contains("Hub Root"));
+
+    let missing_asset = http.get(format!("{base_url}/assets/missing.js")).send()?;
+    assert_eq!(missing_asset.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let missing_api = http.get(format!("{base_url}/v1/nonexistent")).send()?;
+    assert_eq!(missing_api.status(), reqwest::StatusCode::NOT_FOUND);
+    let missing_api_json: serde_json::Value = missing_api.json()?;
+    assert_eq!(missing_api_json["error"], "not found");
+
+    let traversal = http.get(format!("{base_url}/../Cargo.toml")).send()?;
+    assert!(
+        traversal.status() == reqwest::StatusCode::BAD_REQUEST
+            || traversal.status() == reqwest::StatusCode::NOT_FOUND
+    );
 
     handle.abort();
     Ok(())

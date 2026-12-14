@@ -3,23 +3,26 @@
   "features": {
     "mpr_navigation": {
       "summary": "Synchronized Axial, Coronal, Sagittal, and arbitrary oblique PlaneFrame MPR slicing with cut-plane indicators, Window/Level presets, and LPS/IJK picking.",
-      "crates": ["med-core", "med-render", "med-app"],
+      "crates": ["med-core", "med-render", "med-app", "med-wasm"],
       "commands": ["set_crosshair", "set_window_level", "set_display_flags", "set_oblique_plane"],
       "mcp_tools": ["get_session_state", "dispatch_command", "render_viewport", "set_oblique_plane"],
       "ui_files": [
-        "apps/web/src/features/TopBar.tsx",
-        "apps/web/src/features/QuadViewport.tsx",
-        "apps/web/src/features/ToolPalette.tsx",
-        "apps/web/src/framework/useViewportSurface.ts"
+        "apps/editor/src/features/chrome/TopBar.tsx",
+        "apps/editor/src/features/viewport/QuadViewport.tsx",
+        "apps/editor/src/features/tools/ToolPalette.tsx",
+        "apps/editor/src/framework/useViewportSurface.ts"
       ],
       "qa_checks": ["pelvis_quad_non_blank", "oblique_plane_and_mesh_bridge", "oblique_cross_plane_stability"]
     },
     "multi_backend_roi_engine": {
       "summary": "Authoritative Voxel, Contour, and Mesh ROI structures with lazy conversion graph and generation-tracked caches.",
-      "crates": ["med-roi", "med-app"],
+      "crates": ["med-roi", "med-app", "med-wasm"],
       "commands": ["create_roi", "delete_roi", "set_roi_visibility", "convert_roi_backend", "undo", "redo"],
       "mcp_tools": ["create_roi", "convert_roi_backend", "undo", "redo"],
-      "ui_files": ["apps/web/src/features/RoiPanel.tsx", "apps/web/src/features/ToolPalette.tsx"],
+      "ui_files": [
+        "apps/editor/src/features/structures/RoiPanel.tsx",
+        "apps/editor/src/features/tools/ToolPalette.tsx"
+      ],
       "qa_checks": ["calibration_analytic_volume", "voxel_contour_voxel_dice", "mesh_contour_voxel_dice", "decoupled_smooth_slicing"]
     },
     "voxel_editing": {
@@ -27,7 +30,10 @@
       "crates": ["med-roi", "med-app"],
       "commands": ["threshold_roi", "margin_roi", "boolean_roi"],
       "mcp_tools": ["threshold_roi", "margin_roi", "boolean_roi"],
-      "ui_files": ["apps/web/src/features/ToolPalette.tsx", "apps/web/src/features/QuadViewport.tsx"],
+      "ui_files": [
+        "apps/editor/src/features/tools/ToolPalette.tsx",
+        "apps/editor/src/features/viewport/QuadViewport.tsx"
+      ],
       "qa_checks": ["multi_backend_workflow_and_undo"]
     },
     "contour_editing": {
@@ -35,7 +41,10 @@
       "crates": ["med-roi", "med-app"],
       "commands": ["contour_brush_2d", "oblique_contour_brush", "add_contour_polygon", "oblique_add_polygon", "nudge_contour", "interpolate_contours"],
       "mcp_tools": ["contour_brush", "oblique_contour_brush", "add_contour_polygon", "interpolate_contours"],
-      "ui_files": ["apps/web/src/features/QuadViewport.tsx", "apps/web/src/features/ToolPalette.tsx"],
+      "ui_files": [
+        "apps/editor/src/features/viewport/QuadViewport.tsx",
+        "apps/editor/src/features/tools/ToolPalette.tsx"
+      ],
       "qa_checks": ["multi_backend_workflow_and_undo", "oblique_plane_and_mesh_bridge", "oblique_cross_plane_stability"]
     },
     "mesh_editing": {
@@ -43,7 +52,10 @@
       "crates": ["med-roi", "med-render", "med-app"],
       "commands": ["deform_mesh", "smooth_mesh", "sculpt_mesh", "set_camera_3d"],
       "mcp_tools": ["deform_mesh", "smooth_mesh", "sculpt_mesh", "render_viewport"],
-      "ui_files": ["apps/web/src/features/QuadViewport.tsx", "apps/web/src/features/ToolPalette.tsx"],
+      "ui_files": [
+        "apps/editor/src/features/viewport/QuadViewport.tsx",
+        "apps/editor/src/features/tools/ToolPalette.tsx"
+      ],
       "qa_checks": ["multi_backend_workflow_and_undo", "mesh_contour_voxel_dice"]
     },
     "medical_io": {
@@ -51,7 +63,10 @@
       "crates": ["med-io", "med-app"],
       "commands": ["load_phantom"],
       "mcp_tools": ["load_phantom", "export_rtstruct", "export_nifti"],
-      "ui_files": ["apps/web/src/features/TopBar.tsx", "apps/web/src/framework/useWorkbench.ts"],
+      "ui_files": [
+        "apps/editor/src/features/chrome/TopBar.tsx",
+        "apps/editor/src/framework/useWorkbench.ts"
+      ],
       "qa_checks": ["nifti_rtstruct_roundtrip"]
     },
     "headless_cli_mcp": {
@@ -59,7 +74,9 @@
       "crates": ["med-mcp", "med-cli", "med-app"],
       "commands": [],
       "mcp_tools": ["render_viewport", "run_visual_qa", "get_session_state"],
-      "ui_files": ["apps/web/src/features/StatusBar.tsx"],
+      "ui_files": [
+        "apps/editor/src/features/chrome/StatusBar.tsx"
+      ],
       "qa_checks": ["pelvis_quad_non_blank"]
     },
     "visual_qa_harness": {
@@ -67,7 +84,9 @@
       "crates": ["med-app", "med-render", "med-cli"],
       "commands": [],
       "mcp_tools": ["run_visual_qa"],
-      "ui_files": ["apps/web/src/engine/tauriTransport.ts"],
+      "ui_files": [
+        "packages/med-editor-engine/src/tauriTransport.ts"
+      ],
       "qa_checks": [
         "pelvis_quad_non_blank",
         "calibration_analytic_volume",
@@ -98,8 +117,10 @@
       "commands": [],
       "mcp_tools": ["vault_commit_session", "vault_lock_commit", "vault_fetch_lock", "vault_status"],
       "ui_files": [
-        "apps/web/src/features/VaultPanel.tsx",
-        "apps/web/src/framework/useVault.ts"
+        "apps/editor/src/features/vault-sync/VaultPanel.tsx",
+        "apps/editor/src/framework/useVaultSync.ts",
+        "apps/hub/src/features/locks/LocksView.tsx",
+        "apps/hub/src/features/releases/ReleasesView.tsx"
       ],
       "qa_checks": [
         "multi_backend_commit_and_checkout",
@@ -109,13 +130,13 @@
       ]
     },
     "vault_server_sync": {
-      "summary": "Single-binary zero-cloud HTTP server with Argon2 RBAC tokens, incremental CAS blob sync, offline branch auto-merge, and one-command deployment.",
+      "summary": "Single-binary zero-cloud HTTP server with Argon2 RBAC tokens, incremental CAS blob sync, offline branch auto-merge, server-side phantom seeding, and static Hub hosting on /.",
       "crates": ["med-vault-server", "med-vault", "med-cli"],
       "commands": [],
       "mcp_tools": [],
       "ui_files": [
-        "apps/web/src/engine/vaultClient.ts",
-        "apps/web/src/features/VaultPanel.tsx"
+        "packages/med-vault-client/src/vaultClient.ts",
+        "apps/editor/src/features/vault-sync/VaultPanel.tsx"
       ],
       "qa_checks": ["offline_sync_and_disjoint_merge"]
     },
@@ -125,28 +146,33 @@
       "commands": [],
       "mcp_tools": [],
       "ui_files": [
-        "apps/web/src/engine/collabSocket.ts",
-        "apps/web/src/shared/spatialProjection.ts",
-        "apps/web/src/framework/useCollab.ts",
-        "apps/web/src/features/CollabOverlay.tsx",
-        "apps/web/src/features/VaultPanel.tsx"
+        "packages/med-vault-client/src/collabSocket.ts",
+        "packages/med-protocol/src/spatialProjection.ts",
+        "apps/editor/src/framework/useCollab.ts",
+        "apps/editor/src/features/collab/CollabOverlay.tsx",
+        "apps/editor/src/features/vault-sync/VaultPanel.tsx",
+        "apps/hub/src/features/live-rooms/LiveRoomsView.tsx"
       ],
       "qa_checks": ["websocket_live_collab_presence_late_join_and_lock_notifications"]
     },
     "vault_hub": {
-      "summary": "Default-landing Data Vault Hub with aggregated /v1/hub catalog, search/filter/sort across cases, ROI/commit/lock inspector, ML release builder, live room monitor, case import, and one-click Open in Viewer.",
+      "summary": "Standalone Data Vault Hub served directly on / by med-vault-server, featuring /v1/hub catalog, search/filter/sort across cases, ROI/commit/lock inspector, ML release builder, live room monitor, server phantom & NIfTI import, and deep-link Open in Editor.",
       "crates": ["med-vault-types", "med-vault-server"],
       "commands": [],
       "mcp_tools": [],
       "ui_files": [
-        "apps/web/src/shared/hubFilter.ts",
-        "apps/web/src/engine/vaultClient.ts",
-        "apps/web/src/framework/useVault.ts",
-        "apps/web/src/features/VaultHub.tsx",
-        "apps/web/src/features/HubInspector.tsx",
-        "apps/web/src/features/HubImportModal.tsx",
-        "apps/web/src/features/TopBar.tsx",
-        "apps/web/src/App.tsx"
+        "packages/med-protocol/src/hubFilter.ts",
+        "packages/med-protocol/src/launch.ts",
+        "packages/med-vault-client/src/vaultClient.ts",
+        "apps/hub/src/framework/useHubCatalog.ts",
+        "apps/hub/src/features/header/HubHeader.tsx",
+        "apps/hub/src/features/catalog/CaseCatalog.tsx",
+        "apps/hub/src/features/inspector/CaseInspector.tsx",
+        "apps/hub/src/features/ingest/CaseImportModal.tsx",
+        "apps/hub/src/features/locks/LocksView.tsx",
+        "apps/hub/src/features/releases/ReleasesView.tsx",
+        "apps/hub/src/features/live-rooms/LiveRoomsView.tsx",
+        "apps/hub/src/app/App.tsx"
       ],
       "qa_checks": ["websocket_live_collab_presence_late_join_and_lock_notifications"]
     },
@@ -155,7 +181,7 @@
       "crates": ["med-roi", "med-render", "med-app", "med-cli"],
       "commands": ["contour_brush_2d", "oblique_contour_brush", "deform_mesh", "set_crosshair"],
       "mcp_tools": [],
-      "ui_files": ["apps/web/src/features/QuadViewport.tsx"],
+      "ui_files": ["apps/editor/src/features/viewport/QuadViewport.tsx"],
       "qa_checks": [
         "axial_contour_brush_drag",
         "oblique_brush_cold_promote",

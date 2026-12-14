@@ -161,6 +161,24 @@ pub struct HubCaseEntry {
     pub updated_at: i64,
 }
 
+/// Built-in deterministic phantom preset selectable when creating a server-side case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhantomPreset {
+    Pelvis,
+    Thorax,
+    Calibration,
+}
+
+/// Request to generate and commit a deterministic synthetic phantom case on the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatePhantomCaseRequest {
+    pub branch: BranchName,
+    pub kind: PhantomPreset,
+    pub description: Option<String>,
+    pub message: Option<String>,
+}
+
 /// Single-shot hub catalog snapshot powering search, filtering, and inspection across the vault.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HubCatalogResponse {

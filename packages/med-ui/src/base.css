@@ -1,0 +1,193 @@
+.brand {
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: var(--accent);
+  margin-right: 8px;
+  white-space: nowrap;
+}
+
+.sep {
+  width: 1px;
+  height: 22px;
+  background: var(--border);
+  flex-shrink: 0;
+}
+
+.section-title {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  margin: 0 0 6px 0;
+  font-weight: 600;
+}
+
+.btn {
+  background: var(--panel-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 5px 9px;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.btn:hover:not(:disabled) {
+  border-color: #334155;
+  background: #1e293b;
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: rgba(45, 212, 191, 0.1);
+}
+
+.btn-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+
+.btn-row {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+select,
+input[type="text"],
+input[type="password"],
+input[type="number"],
+.text-input {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 4px 7px;
+  font-size: 12px;
+}
+
+.badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  text-transform: uppercase;
+}
+
+.badge-voxel {
+  background: rgba(56, 189, 248, 0.16);
+  color: var(--voxel);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+}
+
+.badge-contour {
+  background: rgba(251, 191, 36, 0.16);
+  color: var(--contour);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+}
+
+.badge-mesh {
+  background: rgba(192, 132, 252, 0.16);
+  color: var(--mesh);
+  border: 1px solid rgba(192, 132, 252, 0.4);
+}
+
+.badge-locked {
+  background: rgba(34, 197, 94, 0.16);
+  color: #4ade80;
+  border: 1px solid rgba(74, 222, 128, 0.45);
+}
+
+.badge-active-commit {
+  background: rgba(45, 212, 191, 0.16);
+  color: var(--accent);
+  border: 1px solid rgba(45, 212, 191, 0.45);
+}
+
+.cache-pill {
+  padding: 1px 5px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.cache-pill-fresh {
+  color: var(--accent);
+  border-color: rgba(45, 212, 191, 0.45);
+}
+
+.roi-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.vault-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.vault-card {
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vault-commit {
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vault-commit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.vault-commit-msg {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.vault-error {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: rgba(248, 113, 113, 0.12);
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  color: var(--danger);
+  font-size: 11px;
+}
+
+.collab-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}

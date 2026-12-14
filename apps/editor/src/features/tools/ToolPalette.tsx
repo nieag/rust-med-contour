@@ -1,0 +1,330 @@
+import type { EditCommand, RoiSummary, ToolMode, ViewState } from "@medcontour/protocol";
+import styles from "./ToolPalette.module.css";
+
+interface ToolPaletteProps {
+  tool: ToolMode;
+  setTool: (t: ToolMode) => void;
+  brushRadius: number;
+  setBrushRadius: (r: number) => void;
+  viewState: ViewState | null;
+  selectedRoi: RoiSummary | null;
+  otherRois: RoiSummary[];
+  onCommand: (cmd: EditCommand) => void;
+}
+
+const TOOLS: { id: ToolMode; label: string; backendHint: string }[] = [
+  { id: "crosshair", label: "Crosshair", backendHint: "NAV" },
+  { id: "brush", label: "Contour Brush", backendHint: "CONTOUR" },
+  { id: "eraser", label: "Contour Eraser", backendHint: "CONTOUR" },
+  { id: "contour_draw", label: "Draw Polygon", backendHint: "CONTOUR" },
+  { id: "deform", label: "Deform 3D", backendHint: "MESH" },
+  { id: "sculpt_push", label: "Sculpt +Push", backendHint: "MESH" },
+  { id: "sculpt_pull", label: "Sculpt -Pull", backendHint: "MESH" },
+];
+
+export function ToolPalette({
+  tool,
+  setTool,
+  brushRadius,
+  setBrushRadius,
+  viewState,
+  selectedRoi,
+  otherRois,
+  onCommand,
+}: ToolPaletteProps) {
+  const sendOblique = (
+    patch: Partial<{
+      enabled: boolean;
+      tiltX: number;
+      tiltY: number;
+      spinZ: number;
+      offsetMm: number;
+    }>
+  ) => {
+    const enabled = patch.enabled ?? viewState?.oblique_enabled ?? true;
+    const tilt_x_deg = patch.tiltX ?? viewState?.oblique_tilt_x_deg ?? 0;
+    const tilt_y_deg = patch.tiltY ?? viewState?.oblique_tilt_y_deg ?? 0;
+    const spin_z_deg = patch.spinZ ?? viewState?.oblique_spin_z_deg ?? 0;
+    const offset_mm = patch.offsetMm ?? viewState?.oblique_offset_mm ?? 0;
+    onCommand({
+      type: "set_oblique_plane",
+      enabled,
+      tilt_x_deg,
+      tilt_y_deg,
+      spin_z_deg,
+      offset_mm,
+    });
+  };
+
+  return (
+    <aside className={styles.sidebar}>
+      <div>
+        <h3 className="section-title">Editing Tools</h3>
+        <div className="btn-grid">
+          {TOOLS.map((t) => (
+            <button
+              key={t.id}
+              className={`btn ${tool === t.id ? "btn-active" : ""}`}
+              onClick={() => setTool(t.id)}
+              title={`Backend: ${t.backendHint}`}
+              style={{ textAlign: "left", justifyContent: "flex-start" }}
+            >
+              <div>
+                <div>{t.label}</div>
+                <div style={{ fontSize: 9, color: "var(--muted)" }}>{t.backendHint}</div>
+              </div>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div>
+        <h3 className="section-title">Brush / Sculpt Radius: {brushRadius} mm</h3>
+        <input
+          type="range"
+          min={4}
+          max={30}
+          step={1}
+          value={brushRadius}
+          onChange={(e) => setBrushRadius(Number(e.target.value))}
+          style={{ width: "100%" }}
+        />
+      </div>
+
+      {viewState && (
+        <div>
+          <h3 className="section-title">Slice Plane (Oblique)</h3>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div className="btn-row">
+              <button
+                className={`btn ${!viewState.oblique_enabled ? "btn-active" : ""}`}
+                onClick={() => sendOblique({ enabled: false })}
+              >
+                Axial
+              </button>
+              <button
+                className={`btn ${viewState.oblique_enabled ? "btn-active" : ""}`}
+                onClick={() =>
+                  sendOblique({
+                    enabled: true,
+                    tiltX:
+                      viewState.oblique_tilt_x_deg === 0 && viewState.oblique_tilt_y_deg === 0
+                        ? 30
+                        : viewState.oblique_tilt_x_deg,
+                  })
+                }
+              >
+                Oblique
+              </button>
+              <button
+                className="btn"
+                onClick={() =>
+                  sendOblique({ enabled: true, tiltX: 0, tiltY: 0, spinZ: 0, offsetMm: 0 })
+                }
+              >
+                Reset
+              </button>
+            </div>
+            <div className="btn-grid">
+              <button
+                className="btn"
+                onClick={() => sendOblique({ enabled: true, tiltX: 30, tiltY: 0 })}
+              >
+                Tilt +30°
+              </button>
+              <button
+                className="btn"
+                onClick={() => sendOblique({ enabled: true, tiltX: -35, tiltY: 25 })}
+              >
+                Tilt -35°/+25°
+              </button>
+              <button
+                className="btn"
+                onClick={() => sendOblique({ enabled: true, tiltX: 45, tiltY: 0 })}
+              >
+                Pitch +45°
+              </button>
+              <button
+                className="btn"
+                onClick={() => sendOblique({ enabled: true, tiltX: 0, tiltY: 45 })}
+              >
+                Roll +45°
+              </button>
+            </div>
+            <label style={{ fontSize: 10, color: "var(--muted)" }}>
+              Tilt X: {Math.round(viewState.oblique_tilt_x_deg)}°
+              <input
+                type="range"
+                min={-90}
+                max={90}
+                step={5}
+                value={viewState.oblique_tilt_x_deg}
+                onChange={(e) => sendOblique({ enabled: true, tiltX: Number(e.target.value) })}
+                style={{ width: "100%" }}
+              />
+            </label>
+            <label style={{ fontSize: 10, color: "var(--muted)" }}>
+              Tilt Y: {Math.round(viewState.oblique_tilt_y_deg)}°
+              <input
+                type="range"
+                min={-90}
+                max={90}
+                step={5}
+                value={viewState.oblique_tilt_y_deg}
+                onChange={(e) => sendOblique({ enabled: true, tiltY: Number(e.target.value) })}
+                style={{ width: "100%" }}
+              />
+            </label>
+            <label style={{ fontSize: 10, color: "var(--muted)" }}>
+              Spin Z: {Math.round(viewState.oblique_spin_z_deg)}°
+              <input
+                type="range"
+                min={-180}
+                max={180}
+                step={5}
+                value={viewState.oblique_spin_z_deg}
+                onChange={(e) => sendOblique({ enabled: true, spinZ: Number(e.target.value) })}
+                style={{ width: "100%" }}
+              />
+            </label>
+            <label style={{ fontSize: 10, color: "var(--muted)" }}>
+              Normal Offset: {Math.round(viewState.oblique_offset_mm)} mm
+              <input
+                type="range"
+                min={-80}
+                max={80}
+                step={1}
+                value={viewState.oblique_offset_mm}
+                onChange={(e) => sendOblique({ enabled: true, offsetMm: Number(e.target.value) })}
+                style={{ width: "100%" }}
+              />
+            </label>
+          </div>
+        </div>
+      )}
+
+      {selectedRoi && (
+        <>
+          <div>
+            <h3 className="section-title">Editing Backend ({selectedRoi.name})</h3>
+            <div className="btn-row">
+              {(["contour", "mesh"] as const).map((b) => (
+                <button
+                  key={b}
+                  className={`btn ${selectedRoi.authoritative === b ? "btn-active" : ""}`}
+                  onClick={() =>
+                    onCommand({
+                      type: "convert_roi_backend",
+                      roi_id: selectedRoi.id,
+                      target: b,
+                    })
+                  }
+                >
+                  {b.toUpperCase()}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <h3 className="section-title">Contour &amp; Mesh Ops</h3>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <button
+                className="btn"
+                onClick={() =>
+                  onCommand({ type: "interpolate_contours", roi_id: selectedRoi.id })
+                }
+              >
+                Interpolate Contour Slices
+              </button>
+              <div className="btn-grid">
+                <button
+                  className="btn"
+                  onClick={() =>
+                    onCommand({ type: "margin_roi", roi_id: selectedRoi.id, margin_mm: 5.0 })
+                  }
+                >
+                  Margin +5mm
+                </button>
+                <button
+                  className="btn"
+                  onClick={() =>
+                    onCommand({ type: "margin_roi", roi_id: selectedRoi.id, margin_mm: -3.0 })
+                  }
+                >
+                  Margin -3mm
+                </button>
+              </div>
+              <button
+                className="btn"
+                onClick={() =>
+                  onCommand({
+                    type: "smooth_mesh",
+                    roi_id: selectedRoi.id,
+                    iterations: 3,
+                    lambda: 0.5,
+                  })
+                }
+              >
+                Taubin Smooth Mesh (3x)
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <h3 className="section-title">Model Prediction (Voxel)</h3>
+            <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+              <button
+                className="btn"
+                onClick={() =>
+                  onCommand({
+                    type: "threshold_roi",
+                    roi_id: selectedRoi.id,
+                    min_hu: 300,
+                    max_hu: 2000,
+                    bounds_lps: null,
+                  })
+                }
+              >
+                Run Bone Seg Model (Voxel)
+              </button>
+              <div style={{ fontSize: 10, color: "var(--muted)" }}>
+                Voxel predictions render as contours + 3D mesh
+              </div>
+            </div>
+          </div>
+
+          {otherRois.length > 0 && (
+            <div>
+              <h3 className="section-title">Boolean Subtract OAR</h3>
+              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                {otherRois.slice(0, 4).map((o) => (
+                  <button
+                    key={o.id}
+                    className="btn"
+                    onClick={() =>
+                      onCommand({
+                        type: "boolean_roi",
+                        target_roi: selectedRoi.id,
+                        other_roi: o.id,
+                        op: "subtract",
+                      })
+                    }
+                  >
+                    Subtract {o.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      <div style={{ marginTop: "auto", fontSize: 11, color: "var(--muted)", lineHeight: 1.4 }}>
+        <div>Wheel: Scroll MPR slice / Zoom 3D</div>
+        <div>Right-drag MPR: Window / Level</div>
+        <div>Drag 3D: Orbit Surface Nets</div>
+      </div>
+    </aside>
+  );
+}

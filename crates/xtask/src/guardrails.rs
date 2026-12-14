@@ -19,6 +19,26 @@ const LAYERS: &[(&str, u8)] = &[
     ("med-cli", 6),
 ];
 
+const JS_LAYERS: &[(&str, u8)] = &[
+    ("@medcontour/protocol", 0),
+    ("@medcontour/vault-client", 1),
+    ("@medcontour/editor-engine", 1),
+    ("@medcontour/ui", 1),
+    ("@medcontour/hub", 2),
+    ("@medcontour/editor", 2),
+];
+
+const JS_WORKSPACES: &[&str] = &[
+    "packages/med-protocol/package.json",
+    "packages/med-vault-client/package.json",
+    "packages/med-editor-engine/package.json",
+    "packages/med-ui/package.json",
+    "apps/hub/package.json",
+    "apps/editor/package.json",
+];
+
+const UI_FEATURE_ROOTS: &[&str] = &["apps/hub/src/features", "apps/editor/src/features"];
+
 const ALLOWED_MARKDOWN: &[&str] = &[
     "ARCHITECTURE.md",
     "AGENTS.md",
@@ -30,6 +50,12 @@ const SKIP_DIRS: &[&str] = &["target", "node_modules", "artifacts", ".git", "was
 
 fn layer_of(name: &str) -> Option<u8> {
     LAYERS
+        .iter()
+        .find_map(|(k, layer)| (*k == name).then_some(*layer))
+}
+
+fn js_layer_of(name: &str) -> Option<u8> {
+    JS_LAYERS
         .iter()
         .find_map(|(k, layer)| (*k == name).then_some(*layer))
 }
@@ -441,6 +467,8 @@ fn check_feature_map(root: &Path) -> Vec<String> {
         "ui_files",
         "qa_checks",
     ];
+    let mut mapped_ui_files: Vec<String> = Vec::new();
+    let mut mapped_crates: Vec<String> = Vec::new();
     for (fname, entry_val) in features {
         let Some(entry) = entry_val.as_object() else {
             errors.push(format!("FEATURE_MAP.json '{fname}' must be an object"));
@@ -459,23 +487,105 @@ fn check_feature_map(root: &Path) -> Vec<String> {
         }
         if let Some(crates) = entry.get("crates").and_then(Value::as_array) {
             for crate_val in crates {
-                if let Some(cname) = crate_val.as_str()
-                    && layer_of(cname).is_none()
-                {
-                    errors.push(format!(
-                        "FEATURE_MAP.json '{fname}' references unknown crate: {cname}"
-                    ));
+                if let Some(cname) = crate_val.as_str() {
+                    if layer_of(cname).is_none() {
+                        errors.push(format!(
+                            "FEATURE_MAP.json '{fname}' references unknown crate: {cname}"
+                        ));
+                    } else {
+                        mapped_crates.push(cname.to_string());
+                    }
                 }
             }
         }
         if let Some(ui_files) = entry.get("ui_files").and_then(Value::as_array) {
             for ui_val in ui_files {
-                if let Some(rel_file) = ui_val.as_str()
-                    && !root.join(rel_file).exists()
-                {
-                    errors.push(format!(
-                        "FEATURE_MAP.json '{fname}' references missing file: {rel_file}"
-                    ));
+                if let Some(rel_file) = ui_val.as_str() {
+                    if !root.join(rel_file).exists() {
+                        errors.push(format!(
+                            "FEATURE_MAP.json '{fname}' references missing file: {rel_file}"
+                        ));
+                    } else {
+                        mapped_ui_files.push(rel_file.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    for (cname, _) in LAYERS {
+        if !mapped_crates.iter().any(|m| m == cname) {
+            errors.push(format!(
+                "FEATURE_MAP.json missing coverage for workspace crate: {cname}"
+            ));
+        }
+    }
+
+    for feat_root in UI_FEATURE_ROOTS {
+        let dir = root.join(feat_root);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            errors.push(format!("Missing UI features directory: {feat_root}"));
+            continue;
+        };
+        let mut slices: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        slices.sort();
+        for slice_dir in slices {
+            let rel_slice = rel_posix(root, &slice_dir);
+            let prefix = format!("{rel_slice}/");
+            if !mapped_ui_files.iter().any(|f| f.starts_with(&prefix)) {
+                errors.push(format!(
+                    "FEATURE_MAP.json missing coverage for UI feature slice: {rel_slice}"
+                ));
+            }
+        }
+    }
+
+    errors
+}
+
+/// Validates the JS/TS monorepo package DAG and ensures `apps/hub` has zero editor-engine/Tauri deps.
+pub fn validate_js_package_manifest(rel: &str, manifest: &Value) -> Vec<String> {
+    let mut errors = Vec::new();
+    let Some(pkg_name) = manifest.get("name").and_then(Value::as_str) else {
+        errors.push(format!("JS manifest missing package name: {rel}"));
+        return errors;
+    };
+    let Some(pkg_layer) = js_layer_of(pkg_name) else {
+        errors.push(format!(
+            "Unknown JS workspace package '{pkg_name}' in {rel}"
+        ));
+        return errors;
+    };
+
+    for dep_section in ["dependencies", "devDependencies", "peerDependencies"] {
+        let Some(deps) = manifest.get(dep_section).and_then(Value::as_object) else {
+            continue;
+        };
+        for dep_name in deps.keys() {
+            if pkg_name == "@medcontour/hub"
+                && (dep_name == "@medcontour/editor-engine" || dep_name.starts_with("@tauri-apps/"))
+            {
+                errors.push(format!(
+                    "JS boundary violation: {pkg_name} cannot depend on {dep_name}"
+                ));
+            }
+            if dep_name.starts_with("@medcontour/") {
+                match js_layer_of(dep_name) {
+                    Some(dep_layer) if dep_layer >= pkg_layer => {
+                        errors.push(format!(
+                            "JS DAG violation: {pkg_name} (L{pkg_layer}) depends on {dep_name} (L{dep_layer})"
+                        ));
+                    }
+                    None => {
+                        errors.push(format!(
+                            "Unknown workspace dependency '{dep_name}' in {pkg_name}"
+                        ));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -484,10 +594,34 @@ fn check_feature_map(root: &Path) -> Vec<String> {
     errors
 }
 
-/// Executes all architecture, hygiene, markdown, and feature-map guardrails.
+fn check_js_workspace_dag(root: &Path) -> Vec<String> {
+    let mut errors = Vec::new();
+    for rel in JS_WORKSPACES {
+        let path = root.join(rel);
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                errors.push(format!("failed reading {rel}: {e}"));
+                continue;
+            }
+        };
+        let manifest: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(format!("failed parsing {rel}: {e}"));
+                continue;
+            }
+        };
+        errors.extend(validate_js_package_manifest(rel, &manifest));
+    }
+    errors
+}
+
+/// Executes all architecture, JS workspace DAG, hygiene, markdown, and feature-map guardrails.
 pub fn run(root: &Path) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     errors.extend(check_cargo_dag(root));
+    errors.extend(check_js_workspace_dag(root));
     errors.extend(check_rust_hygiene(root));
     errors.extend(check_markdown_allowlist(root));
     errors.extend(check_feature_map(root));
@@ -500,7 +634,9 @@ pub fn run(root: &Path) -> Result<(), Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::scan_rust_comments_and_allows;
+    use serde_json::json;
+
+    use super::{scan_rust_comments_and_allows, validate_js_package_manifest};
 
     #[test]
     fn scanner_allows_doc_comments_strings_chars_and_lifetimes() {
@@ -526,5 +662,28 @@ fn demo<'a>(x: &'a str) -> char {
         let src = "fn f() {\n// bad\n/* also bad */\n#[allow(unused)]\n#![allow(all)]\n}\n";
         let errs = scan_rust_comments_and_allows("bad.rs", src);
         assert_eq!(errs.len(), 4, "got errors: {errs:?}");
+    }
+
+    #[test]
+    fn js_dag_rejects_hub_editor_engine_and_upward_deps() {
+        let bad_hub = json!({
+            "name": "@medcontour/hub",
+            "dependencies": {
+                "@medcontour/editor-engine": "*",
+                "@tauri-apps/api": "^2.9.1"
+            }
+        });
+        let hub_errs = validate_js_package_manifest("apps/hub/package.json", &bad_hub);
+        assert_eq!(hub_errs.len(), 2, "got errors: {hub_errs:?}");
+
+        let bad_proto = json!({
+            "name": "@medcontour/protocol",
+            "dependencies": {
+                "@medcontour/vault-client": "*"
+            }
+        });
+        let proto_errs =
+            validate_js_package_manifest("packages/med-protocol/package.json", &bad_proto);
+        assert_eq!(proto_errs.len(), 1, "got errors: {proto_errs:?}");
     }
 }

@@ -120,28 +120,31 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: apps/web/package-lock.json
+          cache-dependency-path: package-lock.json
 
       - name: Build med-wasm WebAssembly package
-        run: wasm-pack build crates/med-wasm --target web --out-dir ../../apps/web/src/wasm-pkg
+        run: wasm-pack build crates/med-wasm --target web --out-dir ../../packages/med-editor-engine/src/wasm-pkg
 
-      - name: Install web dependencies
-        run: npm --prefix apps/web ci
+      - name: Install workspace dependencies
+        run: npm ci
 
-      - name: Lint web UI
-        run: npm --prefix apps/web run lint
+      - name: Run JS/TS unit tests
+        run: npm run test
 
-      - name: Typecheck web UI
-        run: npm --prefix apps/web run typecheck
+      - name: Lint JS/TS workspace
+        run: npm run lint
 
-      - name: Build web UI
-        run: npm --prefix apps/web run build
+      - name: Typecheck JS/TS workspace
+        run: npm run typecheck
 
-      - name: Upload web dist for desktop check
+      - name: Build Hub and Editor web apps
+        run: npm run build
+
+      - name: Upload editor dist for desktop check
         uses: actions/upload-artifact@v4
         with:
-          name: web-dist
-          path: apps/web/dist
+          name: editor-dist
+          path: apps/editor/dist
           retention-days: 1
 
   desktop-check:
@@ -155,11 +158,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download built web dist
+      - name: Download built editor dist
         uses: actions/download-artifact@v4
         with:
-          name: web-dist
-          path: apps/web/dist
+          name: editor-dist
+          path: apps/editor/dist
 
       - name: Install Tauri Linux system dependencies
         if: matrix.os == 'ubuntu-latest'

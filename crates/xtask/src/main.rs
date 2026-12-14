@@ -21,7 +21,7 @@ fn main() -> ExitCode {
             match guardrails::run(&root) {
                 Ok(()) => {
                     println!(
-                        "Poteto guardrails OK (DAG, zero-allow, zero-comment, markdown allowlist, feature map)."
+                        "Poteto guardrails OK (Rust DAG, JS DAG, zero-allow, zero-comment, markdown allowlist, feature map coverage)."
                     );
                     ExitCode::SUCCESS
                 }

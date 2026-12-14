@@ -1,0 +1,16 @@
+{
+  "name": "@medcontour/editor-engine",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@medcontour/protocol": "*",
+    "@tauri-apps/api": "^2.9.1"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}

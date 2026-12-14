@@ -4,10 +4,10 @@
   "version": "0.1.0",
   "identifier": "dev.medcontour.app",
   "build": {
-    "beforeDevCommand": "npm --prefix ../../web run dev",
+    "beforeDevCommand": "npm --prefix ../../.. run dev:editor",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "npm --prefix ../../web run build",
-    "frontendDist": "../../web/dist"
+    "beforeBuildCommand": "npm --prefix ../../.. run build:editor",
+    "frontendDist": "../../editor/dist"
   },
   "app": {
     "windows": [

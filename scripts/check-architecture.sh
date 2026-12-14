@@ -14,12 +14,13 @@ echo "==> 3. Running cargo test --workspace (unit, integration, GPU, MCP, propte
 cargo test --workspace
 
 echo "==> 4. Building med-wasm (WebAssembly)..."
-wasm-pack build crates/med-wasm --target web --out-dir ../../apps/web/src/wasm-pkg
+wasm-pack build crates/med-wasm --target web --out-dir ../../packages/med-editor-engine/src/wasm-pkg
 
-echo "==> 5. Linting, typechecking & building React UI (apps/web)..."
-npm --prefix apps/web run lint
-npm --prefix apps/web run typecheck
-npm --prefix apps/web run build
+echo "==> 5. Testing, linting, typechecking & building JS/TS monorepo (packages/*, apps/hub, apps/editor)..."
+npm run test
+npm run lint
+npm run typecheck
+npm run build
 
 echo "==> 6. Verifying Tauri 2.0 native backend (apps/desktop/src-tauri)..."
 cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml

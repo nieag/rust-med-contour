@@ -20,6 +20,19 @@ struct Args {
     bind: SocketAddr,
     #[arg(long, env = "MED_VAULT_ADMIN_TOKEN")]
     admin_token: Option<String>,
+    #[arg(long, env = "MED_VAULT_HUB_DIR")]
+    hub_dir: Option<PathBuf>,
+}
+
+fn resolve_hub_dir(configured: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(dir) = configured {
+        return Some(dir);
+    }
+    let default_dist = PathBuf::from("./apps/hub/dist");
+    if default_dist.join("index.html").is_file() {
+        return Some(default_dist);
+    }
+    None
 }
 
 #[tokio::main]
@@ -37,12 +50,18 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(token) = vault.ensure_bootstrap_admin(args.admin_token.as_deref())? {
         println!("Initialized bootstrap admin token: {token}");
     }
+    let hub_dir = resolve_hub_dir(args.hub_dir);
     let listener = TcpListener::bind(args.bind).await?;
     let bound = listener.local_addr()?;
     println!(
-        "med-vault-server listening on http://{bound} (data_dir={})",
-        args.data_dir.display()
+        "med-vault-server listening on http://{bound} (data_dir={}, hub_dir={})",
+        args.data_dir.display(),
+        hub_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "disabled".to_string())
     );
-    serve_on_listener(listener, ServerState::new(vault)).await?;
+    let state = ServerState::new(vault).with_hub_dir(hub_dir);
+    serve_on_listener(listener, state).await?;
     Ok(())
 }
