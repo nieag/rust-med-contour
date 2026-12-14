@@ -44,6 +44,7 @@ const ALLOWED_MARKDOWN: &[&str] = &[
     "AGENTS.md",
     "README.md",
     "docs/BACKEND_DESIGN.md",
+    "docs/WORKBENCH_DESIGN.md",
 ];
 
 const SKIP_DIRS: &[&str] = &["target", "node_modules", "artifacts", ".git", "wasm-pkg"];
