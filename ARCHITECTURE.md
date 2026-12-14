@@ -31,7 +31,7 @@ Layer 6:
 
 ## Deterministic Guardrails & Verification
 
-- `crates/xtask` (`cargo run -p xtask -- guardrails`) enforces Cargo DAG layers, zero `#[allow(...)]`, zero implementation comments, markdown allowlist (`ARCHITECTURE.md`, `AGENTS.md`, `README.md`), zero wildcard `pub use *`, and `FEATURE_MAP.json` integrity.
+- `crates/xtask` (`cargo run -p xtask -- guardrails`) enforces Cargo DAG layers, zero `#[allow(...)]`, zero implementation comments, markdown allowlist (`ARCHITECTURE.md`, `AGENTS.md`, `README.md`, `docs/BACKEND_DESIGN.md`), zero wildcard `pub use *`, and `FEATURE_MAP.json` integrity.
 - `apps/web/eslint.config.js` bans `useEffect` and timers outside `src/framework/`, bans `wasm-pkg`/`@tauri-apps/*` outside `src/engine/`, and bans comments/`eslint-disable`/`any`.
 - `proptest` suites in `med-core`, `med-roi`, and `med-app` verify affine round-trips, boolean laws, multi-backend state-machine invariants, and undo/redo/IO round-trips.
 

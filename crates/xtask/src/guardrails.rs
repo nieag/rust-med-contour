@@ -19,7 +19,12 @@ const LAYERS: &[(&str, u8)] = &[
     ("med-cli", 6),
 ];
 
-const ALLOWED_MARKDOWN: &[&str] = &["ARCHITECTURE.md", "AGENTS.md", "README.md"];
+const ALLOWED_MARKDOWN: &[&str] = &[
+    "ARCHITECTURE.md",
+    "AGENTS.md",
+    "README.md",
+    "docs/BACKEND_DESIGN.md",
+];
 
 const SKIP_DIRS: &[&str] = &["target", "node_modules", "artifacts", ".git", "wasm-pkg"];
 
