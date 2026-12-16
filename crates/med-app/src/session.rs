@@ -38,6 +38,10 @@ pub struct RoiSummary {
     pub authoritative: RepresentationKind,
     pub cache_status: CacheStatus,
     pub metrics: RoiMetrics,
+    #[serde(default)]
+    pub detail_mm: Option<f64>,
+    #[serde(default)]
+    pub sdf_active_bricks: usize,
 }
 
 /// Complete serializable snapshot of the active workbench session.
@@ -148,6 +152,11 @@ impl WorkspaceSession {
                 let roi = self.rois.get_mut_or_err(*roi_id)?;
                 roi.metadata.visible = *visible;
             }
+            EditCommand::SetRoiDetail { roi_id, detail_mm } => {
+                self.push_undo();
+                let roi = self.rois.get_mut_or_err(*roi_id)?;
+                roi.set_detail_mm(*detail_mm);
+            }
             EditCommand::ConvertRoiBackend { roi_id, target } => {
                 self.push_undo();
                 let roi = self.rois.get_mut_or_err(*roi_id)?;
@@ -228,10 +237,7 @@ impl WorkspaceSession {
             EditCommand::MarginRoi { roi_id, margin_mm } => {
                 self.push_undo();
                 let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.mutate_voxel(&geom, |mask| {
-                    *mask = mask.apply_margin_mm(*margin_mm)?;
-                    Ok(())
-                })?;
+                roi.apply_margin_mm(&geom, *margin_mm)?;
             }
             EditCommand::BooleanRoi {
                 target_roi,
@@ -423,6 +429,7 @@ impl WorkspaceSession {
         let mut roi_summaries = Vec::with_capacity(self.rois.rois.len());
         for roi in &mut self.rois.rois {
             let metrics = roi.metrics(geom)?;
+            let perf = roi.perf_stats();
             roi_summaries.push(RoiSummary {
                 id: roi.id,
                 name: roi.metadata.name.clone(),
@@ -433,6 +440,8 @@ impl WorkspaceSession {
                 authoritative: roi.authoritative,
                 cache_status: roi.cache_status(),
                 metrics,
+                detail_mm: roi.metadata.detail_mm,
+                sdf_active_bricks: perf.sdf_active_bricks,
             });
         }
         Ok(SessionSummary {

@@ -1,9 +1,11 @@
+use std::collections::HashMap;
+
 use med_core::{PlaneFrame, SlicePlane, VolumeGeometry};
 use med_roi::{
     BooleanOp, ContourBrushStroke, ContourPolygon, ContourSet, ObliqueBrushStroke,
-    RepresentationKind, RoiId, RoiMetadata, RoiSet, RoiStructure, RtRoiType, VoxelMask,
-    contour_to_mesh, contour_to_voxel, mesh_to_contour, mesh_to_voxel, slice_mesh_on_plane,
-    slice_mesh_on_plane_frame, voxel_to_contour, voxel_to_mesh,
+    RepresentationKind, RoiId, RoiMetadata, RoiSet, RoiStructure, RtRoiType, TriangleMesh,
+    VoxelMask, contour_to_mesh, contour_to_voxel, mesh_to_contour, mesh_to_voxel,
+    slice_mesh_on_plane, slice_mesh_on_plane_frame, voxel_to_contour, voxel_to_mesh,
 };
 
 fn sphere_geom() -> med_core::Result<VolumeGeometry> {
@@ -750,5 +752,374 @@ fn sdf_cache_reused_across_mixed_planes_with_zero_drift() -> med_core::Result<()
         drift_mm < 1e-4,
         "untouched lobe drifted by {drift_mm:.6} mm"
     );
+    Ok(())
+}
+
+fn assert_strict_manifold(mesh: &TriangleMesh, label: &str) {
+    assert!(!mesh.is_empty(), "{label}: mesh is empty");
+    let mut edges: HashMap<(u32, u32), usize> = HashMap::new();
+    for tri in mesh.indices.chunks_exact(3) {
+        for &(u, v) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            let key = if u < v { (u, v) } else { (v, u) };
+            *edges.entry(key).or_insert(0) += 1;
+        }
+    }
+    let bad = edges.values().filter(|&&c| c != 2).count();
+    assert_eq!(
+        bad,
+        0,
+        "{label}: expected all edges shared by 2 triangles, found {bad} non-manifold/open edges out of {}",
+        edges.len()
+    );
+}
+
+fn assert_closed_surface(mesh: &TriangleMesh, label: &str) {
+    assert!(!mesh.is_empty(), "{label}: mesh is empty");
+    let mut edges: HashMap<(u32, u32), usize> = HashMap::new();
+    for tri in mesh.indices.chunks_exact(3) {
+        for &(u, v) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            let key = if u < v { (u, v) } else { (v, u) };
+            *edges.entry(key).or_insert(0) += 1;
+        }
+    }
+    let odd_edges = edges.values().filter(|&&c| c % 2 != 0).count();
+    assert_eq!(
+        odd_edges,
+        0,
+        "{label}: expected 0 open/odd boundary edges across bricks, found {odd_edges} out of {}",
+        edges.len()
+    );
+    let pinch_edges = edges.values().filter(|&&c| c > 2).count();
+    assert!(
+        pinch_edges * 200 <= edges.len(),
+        "{label}: excessive non-manifold pinch edges ({pinch_edges}/{})",
+        edges.len()
+    );
+}
+
+fn make_box_mesh(bmin: [f32; 3], bmax: [f32; 3], div: [usize; 3]) -> TriangleMesh {
+    let mut pos_map: HashMap<[i64; 3], u32> = HashMap::new();
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+
+    let mut intern = |p: [f32; 3]| -> u32 {
+        let key = [
+            (p[0] * 1000.0).round() as i64,
+            (p[1] * 1000.0).round() as i64,
+            (p[2] * 1000.0).round() as i64,
+        ];
+        *pos_map.entry(key).or_insert_with(|| {
+            let id = positions.len() as u32;
+            positions.push(p);
+            id
+        })
+    };
+
+    let lerp = |a: f32, b: f32, i: usize, n: usize| a + (b - a) * (i as f32 / n as f32);
+
+    for (axis, sign_max) in [
+        (0usize, false),
+        (0, true),
+        (1, false),
+        (1, true),
+        (2, false),
+        (2, true),
+    ] {
+        let u_axis = (axis + 1) % 3;
+        let v_axis = (axis + 2) % 3;
+        let nu = div[u_axis];
+        let nv = div[v_axis];
+        let fixed = if sign_max { bmax[axis] } else { bmin[axis] };
+        for iv in 0..nv {
+            for iu in 0..nu {
+                let mut corners = [[0.0_f32; 3]; 4];
+                for (c, (du, dv)) in [(0, 0), (1, 0), (1, 1), (0, 1)].iter().enumerate() {
+                    corners[c][axis] = fixed;
+                    corners[c][u_axis] = lerp(bmin[u_axis], bmax[u_axis], iu + du, nu);
+                    corners[c][v_axis] = lerp(bmin[v_axis], bmax[v_axis], iv + dv, nv);
+                }
+                let q = [
+                    intern(corners[0]),
+                    intern(corners[1]),
+                    intern(corners[2]),
+                    intern(corners[3]),
+                ];
+                if sign_max {
+                    indices.extend_from_slice(&[q[0], q[1], q[2], q[0], q[2], q[3]]);
+                } else {
+                    indices.extend_from_slice(&[q[0], q[2], q[1], q[0], q[3], q[2]]);
+                }
+            }
+        }
+    }
+
+    TriangleMesh::new(positions, indices)
+}
+
+#[test]
+fn sparse_sdf_large_350mm_organ_keeps_fine_detail_and_zero_drift() -> med_core::Result<()> {
+    let geom = sphere_geom()?;
+    let bar = make_box_mesh([-175.0, -24.0, -24.0], [175.0, 24.0, 24.0], [36, 6, 6]);
+    let mut meta = RoiMetadata::new("LargeBar350mm", [56, 189, 248, 255], RtRoiType::External);
+    meta.detail_mm = Some(0.75);
+    let mut roi = RoiStructure::from_mesh(RoiId(20), meta, bar);
+
+    let ob_frame = PlaneFrame::from_euler_deg(&geom, [165.0, 0.0, 0.0], 25.0, 15.0, 0.0);
+    let mut left_before: Vec<[f32; 3]> = Vec::new();
+    for step in 0..10_usize {
+        let off = step as f64 * 0.6;
+        if step % 2 == 0 {
+            roi.apply_oblique_brush(
+                &geom,
+                ObliqueBrushStroke {
+                    frame: ob_frame,
+                    center_lps: [165.0 + off, 0.0, 0.0],
+                    prev_lps: None,
+                    radius_mm: 8.0,
+                    erase: false,
+                },
+            )?;
+        } else {
+            roi.apply_orthogonal_brush(
+                &geom,
+                ContourBrushStroke {
+                    plane: SlicePlane::Axial,
+                    slice_index: 32,
+                    center_lps: [165.0 + off, 0.0, 1.0],
+                    prev_lps: None,
+                    radius_mm: 8.0,
+                    erase: false,
+                },
+            )?;
+        }
+        if step == 0 {
+            left_before = roi
+                .ensure_mesh(&geom)?
+                .positions
+                .iter()
+                .copied()
+                .filter(|p| p[0] < -100.0)
+                .collect();
+        }
+    }
+
+    let stats = roi.perf_stats();
+    assert_eq!(stats.sdf_cache_rebuilds, 1);
+    assert_eq!(stats.sdf_cache_hits, 9);
+    assert!(
+        stats.sdf_active_bricks > 100 && stats.sdf_active_bricks < 8_000,
+        "unexpected active brick count {} for 350mm sparse bar",
+        stats.sdf_active_bricks
+    );
+
+    let final_mesh = roi.ensure_mesh(&geom)?;
+    assert_closed_surface(final_mesh, "large_350mm_sparse_bar");
+    let left_after: Vec<[f32; 3]> = final_mesh
+        .positions
+        .iter()
+        .copied()
+        .filter(|p| p[0] < -100.0)
+        .collect();
+    assert_eq!(
+        left_before.len(),
+        left_after.len(),
+        "untouched left end changed vertex count"
+    );
+    let max_drift = left_before
+        .iter()
+        .zip(left_after.iter())
+        .map(|(a, b)| {
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        })
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_drift < 1e-4,
+        "untouched end of 350mm organ drifted by {max_drift:.6} mm"
+    );
+    Ok(())
+}
+
+#[test]
+fn sparse_sdf_fine_sub_mm_structure_edit() -> med_core::Result<()> {
+    let geom = VolumeGeometry::axis_aligned([32, 32, 32], [-15.5, -15.5, -15.5], [1.0, 1.0, 1.0])?;
+    let mut meta = RoiMetadata::new("MicroStructure", [244, 114, 182, 255], RtRoiType::Oar);
+    meta.detail_mm = Some(0.35);
+    let mut roi = RoiStructure::new_empty(RoiId(21), meta, RepresentationKind::Mesh, &geom)?;
+
+    let frame_ax = PlaneFrame::from_orthogonal(&geom, SlicePlane::Axial, 16);
+    let frame_ob = PlaneFrame::from_euler_deg(&geom, [0.0, 0.0, 0.0], 30.0, 0.0, 0.0);
+    for step in -2..=2_i32 {
+        let f = frame_ax.offset_along_normal(step as f64 * 0.6);
+        roi.apply_oblique_brush(
+            &geom,
+            ObliqueBrushStroke {
+                frame: f,
+                center_lps: f.origin_lps,
+                prev_lps: None,
+                radius_mm: 3.0,
+                erase: false,
+            },
+        )?;
+    }
+    roi.apply_oblique_brush(
+        &geom,
+        ObliqueBrushStroke {
+            frame: frame_ob,
+            center_lps: [2.0, 0.0, 0.0],
+            prev_lps: None,
+            radius_mm: 2.0,
+            erase: false,
+        },
+    )?;
+
+    let mesh = roi.ensure_mesh(&geom)?;
+    assert_closed_surface(mesh, "fine_sub_mm_micro");
+    let vol = mesh.signed_volume_cc();
+    assert!(
+        vol > 0.05 && vol < 0.5,
+        "unexpected micro volume {vol:.3} cc"
+    );
+    let sag_loops = slice_mesh_on_plane(mesh, &geom, SlicePlane::Sagittal, 15);
+    assert!(!sag_loops.is_empty());
+    assert!(
+        sag_loops[0].len() >= 12,
+        "expected fine sagittal loop >= 12 pts, got {}",
+        sag_loops[0].len()
+    );
+    Ok(())
+}
+
+#[test]
+fn continuous_sdf_margin_expand_and_erode_mesh() -> med_core::Result<()> {
+    let geom = sphere_geom()?;
+    let fine =
+        VolumeGeometry::axis_aligned([64, 64, 64], [-47.25, -47.25, -47.25], [1.5, 1.5, 1.5])?;
+    let mut seed = VoxelMask::new_empty(fine)?;
+    seed.paint_sphere_lps([0.0, 0.0, 0.0], 16.0, true);
+    let mesh_seed = voxel_to_mesh(&seed)?;
+
+    let mut meta = RoiMetadata::new("MeshSphere", [245, 76, 76, 255], RtRoiType::Gtv);
+    meta.detail_mm = Some(0.75);
+    let mut roi = RoiStructure::from_mesh(RoiId(22), meta, mesh_seed);
+
+    roi.apply_margin_mm(&geom, 5.0)?;
+    assert_eq!(roi.authoritative, RepresentationKind::Mesh);
+    let expanded = roi.ensure_mesh(&geom)?;
+    assert_closed_surface(expanded, "sdf_margin_plus5");
+    let exp_cc = expanded.signed_volume_cc();
+    let expected_21 = (4.0 / 3.0) * std::f64::consts::PI * 21.0_f64.powi(3) / 1000.0;
+    let err_21 = (exp_cc - expected_21).abs() / expected_21;
+    assert!(
+        err_21 < 0.06,
+        "SDF +5mm margin volume {exp_cc:.2}cc vs {expected_21:.2}cc (err={err_21:.4})"
+    );
+
+    roi.apply_margin_mm(&geom, -4.0)?;
+    assert_eq!(roi.authoritative, RepresentationKind::Mesh);
+    let eroded = roi.ensure_mesh(&geom)?;
+    assert_closed_surface(eroded, "sdf_margin_minus4");
+    let er_cc = eroded.signed_volume_cc();
+    let expected_17 = (4.0 / 3.0) * std::f64::consts::PI * 17.0_f64.powi(3) / 1000.0;
+    let err_17 = (er_cc - expected_17).abs() / expected_17;
+    assert!(
+        err_17 < 0.06,
+        "SDF -4mm margin volume {er_cc:.2}cc vs {expected_17:.2}cc (err={err_17:.4})"
+    );
+    Ok(())
+}
+
+#[test]
+fn continuous_sdf_boolean_union_subtract_intersect_mesh() -> med_core::Result<()> {
+    let fine =
+        VolumeGeometry::axis_aligned([64, 64, 64], [-47.25, -47.25, -47.25], [1.5, 1.5, 1.5])?;
+    let mut mask_a = VoxelMask::new_empty(fine.clone())?;
+    mask_a.paint_sphere_lps([0.0, 0.0, 0.0], 16.0, true);
+    let mut mask_b = VoxelMask::new_empty(fine.clone())?;
+    mask_b.paint_sphere_lps([12.0, 0.0, 0.0], 14.0, true);
+
+    let mesh_a = voxel_to_mesh(&mask_a)?;
+    let mesh_b = voxel_to_mesh(&mask_b)?;
+    let vol_a = mesh_a.signed_volume_cc();
+    let vol_b = mesh_b.signed_volume_cc();
+
+    let mut set = RoiSet::new();
+    let id_a = set.add_mesh(
+        RoiMetadata::new("A", [245, 76, 76, 255], RtRoiType::Gtv),
+        mesh_a.clone(),
+    );
+    let id_sub = set.add_mesh(
+        RoiMetadata::new("A_sub", [245, 160, 76, 255], RtRoiType::Ctv),
+        mesh_a.clone(),
+    );
+    let id_int = set.add_mesh(
+        RoiMetadata::new("A_int", [76, 160, 245, 255], RtRoiType::Ptv),
+        mesh_a,
+    );
+    let id_b = set.add_mesh(
+        RoiMetadata::new("B", [48, 208, 200, 255], RtRoiType::Oar),
+        mesh_b,
+    );
+
+    set.boolean_op(&fine, id_a, id_b, BooleanOp::Union)?;
+    set.boolean_op(&fine, id_sub, id_b, BooleanOp::Subtract)?;
+    set.boolean_op(&fine, id_int, id_b, BooleanOp::Intersect)?;
+
+    assert_eq!(
+        set.get_mut_or_err(id_a)?.authoritative,
+        RepresentationKind::Mesh
+    );
+    assert_eq!(
+        set.get_mut_or_err(id_sub)?.authoritative,
+        RepresentationKind::Mesh
+    );
+    assert_eq!(
+        set.get_mut_or_err(id_int)?.authoritative,
+        RepresentationKind::Mesh
+    );
+
+    let m_union = set.get_mut_or_err(id_a)?.ensure_mesh(&fine)?.clone();
+    let m_sub = set.get_mut_or_err(id_sub)?.ensure_mesh(&fine)?.clone();
+    let m_int = set.get_mut_or_err(id_int)?.ensure_mesh(&fine)?.clone();
+
+    assert_closed_surface(&m_union, "sdf_union");
+    assert_closed_surface(&m_sub, "sdf_subtract");
+    assert_closed_surface(&m_int, "sdf_intersect");
+
+    let v_union = m_union.signed_volume_cc();
+    let v_sub = m_sub.signed_volume_cc();
+    let v_int = m_int.signed_volume_cc();
+
+    let partition_err = ((v_sub + v_int) - vol_a).abs() / vol_a;
+    let inclusion_err = (v_union - (vol_a + vol_b - v_int)).abs() / v_union;
+    assert!(
+        partition_err < 0.05,
+        "V(A\\B)+V(A∩B)={:.2} vs V(A)={vol_a:.2} (err={partition_err:.4})",
+        v_sub + v_int
+    );
+    assert!(
+        inclusion_err < 0.05,
+        "V(A∪B)={v_union:.2} vs inclusion-exclusion {:.2} (err={inclusion_err:.4})",
+        vol_a + vol_b - v_int
+    );
+    Ok(())
+}
+
+#[test]
+fn adaptive_deform_3d_subdivides_stretched_region_watertight() -> med_core::Result<()> {
+    let geom = sphere_geom()?;
+    let mask = make_sphere_mask(&geom, 18.0)?;
+    let mut mesh = voxel_to_mesh(&mask)?;
+    let pre_tris = mesh.triangle_count();
+
+    for step in 0..4 {
+        let x = 18.0 + step as f32 * 3.5;
+        mesh.deform_3d([x, 0.0, 0.0], 12.0, [3.5, 0.0, 0.0]);
+    }
+    let post_tris = mesh.triangle_count();
+    assert!(
+        post_tris > pre_tris,
+        "expected adaptive deform_3d to subdivide stretched triangles ({pre_tris} -> {post_tris})"
+    );
+    assert_strict_manifold(&mesh, "adaptive_deform_3d");
     Ok(())
 }

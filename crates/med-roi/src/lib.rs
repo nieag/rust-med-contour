@@ -15,8 +15,9 @@ pub use contour::{
     ContourBrushStroke, ContourPlaneBasis, ContourPolygon, ContourSet, ObliqueBrushStroke,
 };
 pub use convert::{
-    ObliqueSlabCsgInput, SdfGridCache, SlabShape2D, apply_oblique_slab_csg,
-    apply_oblique_slab_csg_cached, contour_to_mesh, contour_to_voxel, extract_loops_2d,
+    ObliqueSlabCsgInput, SdfGridCache, SlabShape2D, SparseBrickCounts, SparseSdfGrid,
+    apply_oblique_slab_csg, apply_oblique_slab_csg_cached, apply_oblique_slab_csg_from_contour,
+    apply_sdf_boolean_op, apply_sdf_margin_mm, contour_to_mesh, contour_to_voxel, extract_loops_2d,
     mesh_to_contour, mesh_to_voxel, slice_mesh_on_plane, slice_mesh_on_plane_frame,
     voxel_to_contour, voxel_to_mesh,
 };

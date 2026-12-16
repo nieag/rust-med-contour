@@ -24,6 +24,10 @@ pub enum EditCommand {
         roi_id: RoiId,
         visible: bool,
     },
+    SetRoiDetail {
+        roi_id: RoiId,
+        detail_mm: Option<f64>,
+    },
     ConvertRoiBackend {
         roi_id: RoiId,
         target: RepresentationKind,

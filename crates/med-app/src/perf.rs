@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
@@ -5,7 +6,10 @@ use std::time::Instant;
 use med_core::{MedError, PlaneFrame, Result, SlicePlane};
 use med_io::PhantomKind;
 use med_render::{RenderCacheStats, ViewportRenderer, ViewportTarget};
-use med_roi::{RepresentationKind, RoiId, slice_mesh_on_plane, slice_mesh_on_plane_frame};
+use med_roi::{
+    RepresentationKind, RoiId, RoiMetadata, RtRoiType, TriangleMesh, slice_mesh_on_plane,
+    slice_mesh_on_plane_frame,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::command::EditCommand;
@@ -84,6 +88,61 @@ fn pelvis_oblique_frame(session: &WorkspaceSession) -> PlaneFrame {
     vs.oblique_tilt_x_deg = 30.0;
     vs.oblique_tilt_y_deg = -15.0;
     vs.active_oblique_frame(&session.volume.geometry)
+}
+
+fn build_perf_box_mesh(bmin: [f32; 3], bmax: [f32; 3], div: [usize; 3]) -> TriangleMesh {
+    let mut pos_map: HashMap<[i64; 3], u32> = HashMap::new();
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+    let mut intern = |p: [f32; 3]| -> u32 {
+        let key = [
+            (p[0] * 1000.0).round() as i64,
+            (p[1] * 1000.0).round() as i64,
+            (p[2] * 1000.0).round() as i64,
+        ];
+        *pos_map.entry(key).or_insert_with(|| {
+            let id = positions.len() as u32;
+            positions.push(p);
+            id
+        })
+    };
+    let lerp = |a: f32, b: f32, i: usize, n: usize| a + (b - a) * (i as f32 / n as f32);
+    for (axis, sign_max) in [
+        (0usize, false),
+        (0, true),
+        (1, false),
+        (1, true),
+        (2, false),
+        (2, true),
+    ] {
+        let u_axis = (axis + 1) % 3;
+        let v_axis = (axis + 2) % 3;
+        let nu = div[u_axis];
+        let nv = div[v_axis];
+        let fixed = if sign_max { bmax[axis] } else { bmin[axis] };
+        for iv in 0..nv {
+            for iu in 0..nu {
+                let mut corners = [[0.0_f32; 3]; 4];
+                for (c, (du, dv)) in [(0, 0), (1, 0), (1, 1), (0, 1)].iter().enumerate() {
+                    corners[c][axis] = fixed;
+                    corners[c][u_axis] = lerp(bmin[u_axis], bmax[u_axis], iu + du, nu);
+                    corners[c][v_axis] = lerp(bmin[v_axis], bmax[v_axis], iv + dv, nv);
+                }
+                let q = [
+                    intern(corners[0]),
+                    intern(corners[1]),
+                    intern(corners[2]),
+                    intern(corners[3]),
+                ];
+                if sign_max {
+                    indices.extend_from_slice(&[q[0], q[1], q[2], q[0], q[2], q[3]]);
+                } else {
+                    indices.extend_from_slice(&[q[0], q[2], q[1], q[0], q[3], q[2]]);
+                }
+            }
+        }
+    }
+    TriangleMesh::new(positions, indices)
 }
 
 /// Runs the deterministic performance benchmark & cache invariant suite and emits
@@ -536,6 +595,99 @@ pub fn run_perf_suite(out_dir: &Path) -> Result<PerfReport> {
             detail: format!(
                 "hu_hits={} (>=27), contour_hits={} (>=81), mesh_gpu_hits={} (>=27)",
                 stats.mpr_hu_hits, stats.mpr_contour_hits, stats.mesh_gpu_hits
+            ),
+        });
+    }
+
+    {
+        let mut session = WorkspaceSession::from_phantom(PhantomKind::Pelvis)?;
+        let big_mesh = build_perf_box_mesh([-175.0, -24.0, -24.0], [175.0, 24.0, 24.0], [36, 6, 6]);
+        let mut meta = RoiMetadata::new("Sparse350mm", [56, 189, 248, 255], RtRoiType::External);
+        meta.detail_mm = Some(0.75);
+        let big_id = session.rois.add_mesh(meta, big_mesh);
+
+        let left_stats = |s: &mut WorkspaceSession| -> Result<(usize, [f64; 3])> {
+            let geom = s.volume.geometry.clone();
+            let mesh = s.rois.get_mut_or_err(big_id)?.ensure_mesh(&geom)?;
+            let mut sum = [0.0_f64; 3];
+            let mut count = 0usize;
+            for p in &mesh.positions {
+                if p[0] < -100.0 {
+                    sum[0] += p[0] as f64;
+                    sum[1] += p[1] as f64;
+                    sum[2] += p[2] as f64;
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                sum[0] /= count as f64;
+                sum[1] /= count as f64;
+                sum[2] /= count as f64;
+            }
+            Ok((count, sum))
+        };
+        let ob_frame = PlaneFrame::from_euler_deg(
+            &session.volume.geometry,
+            [162.0, 0.0, 0.0],
+            25.0,
+            -10.0,
+            0.0,
+        );
+        session.dispatch(EditCommand::ObliqueContourBrush {
+            roi_id: big_id,
+            frame: ob_frame,
+            center_lps: [162.0, -8.0, 0.0],
+            prev_lps: None,
+            radius_mm: 9.0,
+            erase: false,
+        })?;
+        let (cnt_before, c_before) = left_stats(&mut session)?;
+
+        let mut times = Vec::with_capacity(20);
+        for step in 0..20 {
+            let y = -8.0 + step as f64 * 0.8;
+            let prev = (step > 0).then(|| [162.0, -8.0 + (step - 1) as f64 * 0.8, 0.0]);
+            let t0 = Instant::now();
+            session.dispatch(EditCommand::ObliqueContourBrush {
+                roi_id: big_id,
+                frame: ob_frame,
+                center_lps: [162.0, y, 0.0],
+                prev_lps: prev,
+                radius_mm: 9.0,
+                erase: false,
+            })?;
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        benchmarks.push(summarize_samples(
+            "sparse_large_350mm_brush_drag",
+            times,
+            8.0,
+            16.0,
+            timing_enforced,
+        ));
+
+        let stats = session
+            .rois
+            .get(big_id)
+            .map(|r| r.perf_stats())
+            .unwrap_or_default();
+        let (cnt_after, c_after) = left_stats(&mut session)?;
+        let drift_mm = ((c_after[0] - c_before[0]).powi(2)
+            + (c_after[1] - c_before[1]).powi(2)
+            + (c_after[2] - c_before[2]).powi(2))
+        .sqrt();
+        let dense_cube_bricks = 205_379_usize;
+        let max_sparse_bricks = dense_cube_bricks * 15 / 100;
+        let sparsity_ok = stats.sdf_active_bricks > 50
+            && stats.sdf_active_bricks < max_sparse_bricks
+            && cnt_before == cnt_after
+            && drift_mm < 1e-4;
+        invariants.push(PerfInvariant {
+            name: "sparse_sdf_brick_sparsity_350mm".to_string(),
+            passed: sparsity_ok,
+            detail: format!(
+                "active_bricks={} (<{}), solid_bricks={}, drift={drift_mm:.4}mm",
+                stats.sdf_active_bricks, max_sparse_bricks, stats.sdf_solid_bricks
             ),
         });
     }

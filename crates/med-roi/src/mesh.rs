@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use glam::Vec3;
@@ -198,7 +198,8 @@ impl TriangleMesh {
         self.recompute_normals();
     }
 
-    /// Translates vertices within `radius_mm` of `center_lps` along `delta_lps` using C2 quartic falloff.
+    /// Translates vertices within `radius_mm` of `center_lps` along `delta_lps` using C2 quartic
+    /// falloff, and adaptively splits locally stretched edges to preserve smooth detail.
     pub fn deform_3d(&mut self, center_lps: [f32; 3], radius_mm: f32, delta_lps: [f32; 3]) {
         if radius_mm <= 0.1 || self.positions.is_empty() {
             return;
@@ -218,8 +219,137 @@ impl TriangleMesh {
                 *pos = (p + delta * w).to_array();
             }
         }
+        let focus = (c + delta).to_array();
+        let search_r = radius_mm * 1.25;
+        let max_edge = (radius_mm * 0.22).clamp(1.5, 3.0);
+        self.subdivide_stretched_edges_near(focus, search_r, max_edge);
         self.ensure_outward_winding();
         self.recompute_normals();
+    }
+
+    fn subdivide_stretched_edges_near(
+        &mut self,
+        focus_lps: [f32; 3],
+        search_radius_mm: f32,
+        max_edge_mm: f32,
+    ) {
+        if self.triangle_count() >= 250_000 || self.indices.len() < 3 {
+            return;
+        }
+        let n_orig = self.positions.len();
+        let focus = Vec3::from(focus_lps);
+        let sr2 = search_radius_mm * search_radius_mm;
+        let max_len2 = max_edge_mm * max_edge_mm;
+
+        let edge_key = |u: u32, v: u32| -> (u32, u32) { if u < v { (u, v) } else { (v, u) } };
+        let mut edge_mid: HashMap<(u32, u32), u32> = HashMap::new();
+
+        for tri in self.indices.chunks_exact(3) {
+            let edges = [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])];
+            for (u, v) in edges {
+                let ui = u as usize;
+                let vi = v as usize;
+                if ui >= n_orig || vi >= n_orig || u == v {
+                    continue;
+                }
+                let pu = Vec3::from(self.positions[ui]);
+                let pv = Vec3::from(self.positions[vi]);
+                if pu.distance_squared(focus) > sr2 && pv.distance_squared(focus) > sr2 {
+                    continue;
+                }
+                if pu.distance_squared(pv) <= max_len2 {
+                    continue;
+                }
+                let key = edge_key(u, v);
+                edge_mid.entry(key).or_insert_with(|| {
+                    let mid = ((pu + pv) * 0.5).to_array();
+                    let id = self.positions.len() as u32;
+                    self.positions.push(mid);
+                    id
+                });
+            }
+        }
+
+        if edge_mid.is_empty() {
+            return;
+        }
+
+        let mut new_indices = Vec::with_capacity(self.indices.len() + edge_mid.len() * 6);
+        let n_after = self.positions.len();
+        for tri in self.indices.chunks_exact(3) {
+            let a = tri[0];
+            let b = tri[1];
+            let c = tri[2];
+            if (a as usize) >= n_orig || (b as usize) >= n_orig || (c as usize) >= n_orig {
+                continue;
+            }
+            let mab = edge_mid.get(&edge_key(a, b)).copied();
+            let mbc = edge_mid.get(&edge_key(b, c)).copied();
+            let mca = edge_mid.get(&edge_key(c, a)).copied();
+            match (mab, mbc, mca) {
+                (None, None, None) => new_indices.extend_from_slice(&[a, b, c]),
+                (Some(m0), Some(m1), Some(m2)) => {
+                    new_indices.extend_from_slice(&[a, m0, m2, m0, b, m1, m2, m1, c, m0, m1, m2]);
+                }
+                (Some(m), None, None) => {
+                    new_indices.extend_from_slice(&[a, m, c, m, b, c]);
+                }
+                (None, Some(m), None) => {
+                    new_indices.extend_from_slice(&[b, m, a, m, c, a]);
+                }
+                (None, None, Some(m)) => {
+                    new_indices.extend_from_slice(&[c, m, b, m, a, b]);
+                }
+                (Some(m0), Some(m1), None) => {
+                    emit_two_edge_split(&self.positions, &mut new_indices, [a, b, c], m0, m1);
+                }
+                (None, Some(m0), Some(m1)) => {
+                    emit_two_edge_split(&self.positions, &mut new_indices, [b, c, a], m0, m1);
+                }
+                (Some(m1), None, Some(m0)) => {
+                    emit_two_edge_split(&self.positions, &mut new_indices, [c, a, b], m0, m1);
+                }
+            }
+        }
+        self.indices = new_indices;
+
+        let new_count = n_after - n_orig;
+        let mut new_nbrs: Vec<Vec<usize>> = vec![Vec::new(); new_count];
+        for tri in self.indices.chunks_exact(3) {
+            for idx in 0..3 {
+                let v = tri[idx] as usize;
+                if v >= n_orig && v < n_after {
+                    let slot = &mut new_nbrs[v - n_orig];
+                    for &other in tri {
+                        let oi = other as usize;
+                        if oi != v && oi < n_after && !slot.contains(&oi) {
+                            slot.push(oi);
+                        }
+                    }
+                }
+            }
+        }
+
+        let snapshot = self.positions.clone();
+        for (offset, nbrs) in new_nbrs.iter().enumerate() {
+            if nbrs.is_empty() {
+                continue;
+            }
+            let v = n_orig + offset;
+            let mut avg = [0.0_f32; 3];
+            for &j in nbrs {
+                avg[0] += snapshot[j][0];
+                avg[1] += snapshot[j][1];
+                avg[2] += snapshot[j][2];
+            }
+            let inv = 1.0 / nbrs.len() as f32;
+            let w = 0.15_f32;
+            self.positions[v] = [
+                snapshot[v][0] + w * (avg[0] * inv - snapshot[v][0]),
+                snapshot[v][1] + w * (avg[1] * inv - snapshot[v][1]),
+                snapshot[v][2] + w * (avg[2] * inv - snapshot[v][2]),
+            ];
+        }
     }
 
     /// Exports mesh in Wavefront `.obj` ASCII format.
@@ -244,6 +374,27 @@ impl TriangleMesh {
             );
         }
         out
+    }
+}
+
+#[inline]
+fn emit_two_edge_split(
+    positions: &[[f32; 3]],
+    out: &mut Vec<u32>,
+    tri: [u32; 3],
+    m_ab: u32,
+    m_bc: u32,
+) {
+    let [a, b, c] = tri;
+    out.extend_from_slice(&[m_ab, b, m_bc]);
+    let pa = Vec3::from(positions[a as usize]);
+    let pc = Vec3::from(positions[c as usize]);
+    let pm0 = Vec3::from(positions[m_ab as usize]);
+    let pm1 = Vec3::from(positions[m_bc as usize]);
+    if pa.distance_squared(pm1) <= pc.distance_squared(pm0) {
+        out.extend_from_slice(&[a, m_ab, m_bc, a, m_bc, c]);
+    } else {
+        out.extend_from_slice(&[a, m_ab, c, m_ab, m_bc, c]);
     }
 }
 

@@ -71,6 +71,8 @@ export interface RoiSummary {
   authoritative: RepresentationKind;
   cache_status: CacheStatus;
   metrics: RoiMetrics;
+  detail_mm?: number | null;
+  sdf_active_bricks?: number;
 }
 
 export interface SessionSummary {
@@ -103,6 +105,7 @@ export type EditCommand =
     }
   | { type: "delete_roi"; roi_id: number }
   | { type: "set_roi_visibility"; roi_id: number; visible: boolean }
+  | { type: "set_roi_detail"; roi_id: number; detail_mm: number | null }
   | { type: "convert_roi_backend"; roi_id: number; target: RepresentationKind }
   | {
       type: "paint_brush_3d";

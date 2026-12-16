@@ -50,7 +50,7 @@
     "mesh_editing": {
       "summary": "3D Surface Nets extraction, shrink-free Taubin smoothing, 2D-plane-driven 3D Deform tool with real-time orthogonal mesh slicing, and orbit 3D viewport.",
       "crates": ["med-roi", "med-render", "med-app"],
-      "commands": ["deform_mesh", "smooth_mesh", "sculpt_mesh", "set_camera_3d"],
+      "commands": ["deform_mesh", "smooth_mesh", "sculpt_mesh", "set_camera_3d", "set_roi_detail"],
       "mcp_tools": ["deform_mesh", "smooth_mesh", "sculpt_mesh", "render_viewport"],
       "ui_files": [
         "apps/editor/src/features/viewport/QuadViewport.tsx",
@@ -193,7 +193,9 @@
         "mesh_slice_all_rois_3_planes",
         "mixed_plane_sdf_cache_rebuilds",
         "pelvic_bone_untouched_lobe_drift",
-        "render_cache_hit_rates"
+        "render_cache_hit_rates",
+        "sparse_large_350mm_brush_drag",
+        "sparse_sdf_brick_sparsity_350mm"
       ]
     }
   }

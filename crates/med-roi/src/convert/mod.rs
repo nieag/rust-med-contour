@@ -1,15 +1,17 @@
 mod contour_voxel;
 mod mesh_slice;
 mod sdf_mesh;
+mod sparse_sdf;
 mod voxel_mesh;
 
 pub use contour_voxel::{contour_to_voxel, extract_loops_2d, voxel_to_contour};
 pub use mesh_slice::{
     mesh_to_contour, mesh_to_voxel, slice_mesh_on_plane, slice_mesh_on_plane_frame,
 };
-pub use sdf_mesh::{
-    ObliqueSlabCsgInput, SdfGridCache, SlabShape2D, apply_oblique_slab_csg,
-    apply_oblique_slab_csg_cached,
+pub use sparse_sdf::{
+    ObliqueSlabCsgInput, SlabShape2D, SparseBrickCounts, SparseSdfGrid,
+    SparseSdfGrid as SdfGridCache, apply_oblique_slab_csg, apply_oblique_slab_csg_cached,
+    apply_oblique_slab_csg_from_contour, apply_sdf_boolean_op, apply_sdf_margin_mm,
 };
 pub use voxel_mesh::voxel_to_mesh;
 

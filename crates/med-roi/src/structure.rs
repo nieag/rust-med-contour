@@ -6,12 +6,14 @@ use med_core::{MedError, PlaneFrame, Result, SlicePlane, VolumeGeometry};
 
 use crate::contour::{ContourBrushStroke, ContourPolygon, ContourSet, ObliqueBrushStroke};
 use crate::convert::{
-    ObliqueSlabCsgInput, SdfGridCache, SlabShape2D, apply_oblique_slab_csg_cached, contour_to_mesh,
-    contour_to_voxel, mesh_to_contour, mesh_to_voxel, voxel_to_contour, voxel_to_mesh,
+    ObliqueSlabCsgInput, SdfGridCache, SlabShape2D, apply_oblique_slab_csg_cached,
+    apply_oblique_slab_csg_from_contour, apply_sdf_boolean_op, apply_sdf_margin_mm,
+    contour_to_mesh, contour_to_voxel, mesh_to_contour, mesh_to_voxel, voxel_to_contour,
+    voxel_to_mesh,
 };
 use crate::mesh::TriangleMesh;
 use crate::types::{
-    CacheStatus, ConversionEvent, RepresentationKind, RoiId, RoiMetadata, RoiMetrics,
+    BooleanOp, CacheStatus, ConversionEvent, RepresentationKind, RoiId, RoiMetadata, RoiMetrics,
 };
 use crate::voxel::VoxelMask;
 
@@ -20,6 +22,10 @@ use crate::voxel::VoxelMask;
 pub struct RoiPerfStats {
     pub sdf_cache_hits: usize,
     pub sdf_cache_rebuilds: usize,
+    #[serde(default)]
+    pub sdf_active_bricks: usize,
+    #[serde(default)]
+    pub sdf_solid_bricks: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -187,9 +193,21 @@ impl RoiStructure {
 
     /// Returns SDF incremental cache statistics accumulated on this ROI.
     pub fn perf_stats(&self) -> RoiPerfStats {
+        let counts = self.sdf_cache.as_ref().map(|c| c.data.brick_counts());
         RoiPerfStats {
             sdf_cache_hits: self.sdf_cache_hits,
             sdf_cache_rebuilds: self.sdf_cache_rebuilds,
+            sdf_active_bricks: counts.map_or(0, |c| c.narrow_band_bricks),
+            sdf_solid_bricks: counts.map_or(0, |c| c.solid_inside_bricks),
+        }
+    }
+
+    /// Sets the per-ROI sparse SDF voxel spacing (`0.25..=3.0 mm`, or `None` for default `0.75 mm`).
+    pub fn set_detail_mm(&mut self, detail_mm: Option<f64>) {
+        let normalized = detail_mm.map(|d| d.clamp(0.25, 3.0));
+        if self.metadata.detail_mm != normalized {
+            self.metadata.detail_mm = normalized;
+            self.sdf_cache = None;
         }
     }
 
@@ -526,7 +544,10 @@ impl RoiStructure {
         let a_uv = stroke
             .prev_lps
             .map_or(c_uv, |prev| stroke.frame.lps_to_uv_mm(prev));
-        let half_t = (stroke.frame.slice_step_mm * 0.65).max(1.5);
+        let detail = self.metadata.effective_detail_mm();
+        let half_t = (stroke.frame.slice_step_mm * 0.65)
+            .max(detail * 1.5)
+            .max(0.75);
         self.apply_slab_csg(
             geom,
             &ObliqueSlabCsgInput {
@@ -538,6 +559,7 @@ impl RoiStructure {
                 },
                 half_thickness_mm: half_t,
                 erase: stroke.erase,
+                detail_mm: detail,
             },
         )
     }
@@ -582,7 +604,8 @@ impl RoiStructure {
         }
 
         let clip_uv: Vec<[f64; 2]> = points_lps.iter().map(|&p| frame.lps_to_uv_mm(p)).collect();
-        let half_t = (frame.slice_step_mm * 0.65).max(1.5);
+        let detail = self.metadata.effective_detail_mm();
+        let half_t = (frame.slice_step_mm * 0.65).max(detail * 1.5).max(0.75);
         self.apply_slab_csg(
             geom,
             &ObliqueSlabCsgInput {
@@ -590,6 +613,7 @@ impl RoiStructure {
                 shape: SlabShape2D::Polygon(&clip_uv),
                 half_thickness_mm: half_t,
                 erase: false,
+                detail_mm: detail,
             },
         )
     }
@@ -599,12 +623,47 @@ impl RoiStructure {
         geom: &VolumeGeometry,
         input: &ObliqueSlabCsgInput<'_>,
     ) -> Result<()> {
+        let current_gen = self.generation;
+        let has_fresh_cache = self
+            .sdf_cache
+            .as_ref()
+            .is_some_and(|c| c.generation == current_gen);
+
+        if !has_fresh_cache && self.authoritative == RepresentationKind::Contour {
+            let contours = self
+                .contour
+                .as_ref()
+                .filter(|c| c.generation == current_gen)
+                .map(|c| Arc::clone(&c.data))
+                .unwrap_or_default();
+            let (next_mesh, grid) = apply_oblique_slab_csg_from_contour(&contours, geom, input)?;
+            self.conversion_log.push(ConversionEvent {
+                from: RepresentationKind::Contour,
+                to: RepresentationKind::Mesh,
+                generation: self.generation,
+            });
+            self.sdf_cache_rebuilds += 1;
+            self.generation += 1;
+            self.authoritative = RepresentationKind::Mesh;
+            self.mesh = Some(CachedRep {
+                generation: self.generation,
+                data: Arc::new(next_mesh),
+            });
+            self.sdf_cache = Some(CachedRep {
+                generation: self.generation,
+                data: Arc::new(grid),
+            });
+            self.voxel = None;
+            self.contour = None;
+            self.cached_metrics = None;
+            return Ok(());
+        }
+
         let _ = self.ensure_mesh(geom)?;
         let mesh_rep = self
             .mesh
             .as_ref()
             .ok_or_else(|| MedError::ConversionFailed("mesh cache missing after ensure".into()))?;
-        let current_gen = self.generation;
         let mut cache_opt = self
             .sdf_cache
             .take()
@@ -627,6 +686,62 @@ impl RoiStructure {
             generation: self.generation,
             data: Arc::new(data),
         });
+        self.voxel = None;
+        self.contour = None;
+        self.cached_metrics = None;
+        Ok(())
+    }
+
+    /// Applies an isotropic margin in mm using voxel EDT when `Voxel`-authoritative or
+    /// continuous sparse-brick SDF otherwise, preserving `Mesh` fidelity.
+    pub fn apply_margin_mm(&mut self, geom: &VolumeGeometry, margin_mm: f64) -> Result<()> {
+        if self.authoritative == RepresentationKind::Voxel {
+            return self.mutate_voxel(geom, |mask| {
+                *mask = mask.apply_margin_mm(margin_mm)?;
+                Ok(())
+            });
+        }
+        let detail = self.metadata.effective_detail_mm();
+        let src_mesh = self.ensure_mesh(geom)?.clone();
+        let (next_mesh, grid) = apply_sdf_margin_mm(&src_mesh, margin_mm, detail)?;
+        self.generation += 1;
+        self.authoritative = RepresentationKind::Mesh;
+        self.mesh = Some(CachedRep {
+            generation: self.generation,
+            data: Arc::new(next_mesh),
+        });
+        self.sdf_cache = Some(CachedRep {
+            generation: self.generation,
+            data: Arc::new(grid),
+        });
+        self.sdf_cache_rebuilds += 1;
+        self.voxel = None;
+        self.contour = None;
+        self.cached_metrics = None;
+        Ok(())
+    }
+
+    /// Applies a continuous sparse-brick SDF boolean against `other_mesh`, keeping `self` as `Mesh`.
+    pub fn apply_boolean_with_mesh(
+        &mut self,
+        geom: &VolumeGeometry,
+        other_mesh: &TriangleMesh,
+        op: BooleanOp,
+    ) -> Result<()> {
+        let detail = self.metadata.effective_detail_mm();
+        let self_mesh = self.ensure_mesh(geom)?.clone();
+        let (next_mesh, grid) = apply_sdf_boolean_op(&self_mesh, other_mesh, op, detail)?;
+        self.generation += 1;
+        self.authoritative = RepresentationKind::Mesh;
+        self.mesh = Some(CachedRep {
+            generation: self.generation,
+            data: Arc::new(next_mesh),
+        });
+        self.sdf_cache = Some(CachedRep {
+            generation: self.generation,
+            data: Arc::new(grid),
+        });
+        self.sdf_cache_rebuilds += 1;
         self.voxel = None;
         self.contour = None;
         self.cached_metrics = None;
@@ -729,10 +844,20 @@ impl RoiStructure {
             return Ok(*metrics);
         }
 
-        let volume_cc = match self.authoritative {
-            RepresentationKind::Voxel => self.ensure_voxel(geom)?.volume_cc(),
-            RepresentationKind::Contour => self.ensure_contour(geom)?.volume_cc(geom),
-            RepresentationKind::Mesh => self.ensure_mesh(geom)?.signed_volume_cc().abs(),
+        let fast_mesh_metrics = if self.authoritative == RepresentationKind::Mesh
+            && let Some(ref sc) = self.sdf_cache
+            && sc.generation == self.generation
+        {
+            Some(sc.data.cached_metrics())
+        } else {
+            None
+        };
+
+        let volume_cc = match (self.authoritative, fast_mesh_metrics) {
+            (RepresentationKind::Voxel, _) => self.ensure_voxel(geom)?.volume_cc(),
+            (RepresentationKind::Contour, _) => self.ensure_contour(geom)?.volume_cc(geom),
+            (RepresentationKind::Mesh, Some((vol_cc, _, _))) => vol_cc,
+            (RepresentationKind::Mesh, None) => self.ensure_mesh(geom)?.signed_volume_cc().abs(),
         };
         let voxel_count = self
             .voxel
@@ -744,13 +869,17 @@ impl RoiStructure {
             .as_ref()
             .filter(|c| c.generation == self.generation)
             .map_or((0, 0), |c| (c.data.slice_count(), c.data.total_vertices()));
-        let (triangle_count, surface_area_cm2) = self
-            .mesh
-            .as_ref()
-            .filter(|c| c.generation == self.generation)
-            .map_or((0, 0.0), |c| {
-                (c.data.triangle_count(), c.data.surface_area_cm2())
-            });
+        let (triangle_count, surface_area_cm2) =
+            if let Some((_, tri_cnt, area_cm2)) = fast_mesh_metrics {
+                (tri_cnt, area_cm2)
+            } else {
+                self.mesh
+                    .as_ref()
+                    .filter(|c| c.generation == self.generation)
+                    .map_or((0, 0.0), |c| {
+                        (c.data.triangle_count(), c.data.surface_area_cm2())
+                    })
+            };
         let metrics = RoiMetrics {
             volume_cc,
             voxel_count,

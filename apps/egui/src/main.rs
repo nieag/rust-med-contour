@@ -9,7 +9,7 @@ use med_app::{EditCommand, SessionSummary, WorkspaceSession};
 use med_core::SlicePlane;
 use med_io::PhantomKind;
 use med_render::{GpuContext, RenderSurfaceDesc, ViewportRenderer, ViewportTarget};
-use med_roi::{RepresentationKind, RoiId, RtRoiType};
+use med_roi::{BooleanOp, RepresentationKind, RoiId, RtRoiType};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolMode {
@@ -54,6 +54,8 @@ struct MedEguiApp {
     phantom: PhantomKind,
     tool: ToolMode,
     brush_radius_mm: f64,
+    margin_mm: f64,
+    boolean_other_id: Option<RoiId>,
     last_edit_ms: f64,
     last_render_ms: f64,
     status_msg: Option<String>,
@@ -114,6 +116,7 @@ impl MedEguiApp {
             WorkspaceSession::from_phantom(PhantomKind::Pelvis).map_err(|e| e.to_string())?;
         let summary = session.summary().map_err(|e| e.to_string())?;
         let selected_roi_id = summary.rois.first().map(|r| r.id);
+        let boolean_other_id = summary.rois.get(1).map(|r| r.id);
 
         Ok(Self {
             session,
@@ -132,6 +135,8 @@ impl MedEguiApp {
             phantom: PhantomKind::Pelvis,
             tool: ToolMode::Crosshair,
             brush_radius_mm: 12.0,
+            margin_mm: 5.0,
+            boolean_other_id,
             last_edit_ms: 0.0,
             last_render_ms: 0.0,
             status_msg: None,
@@ -421,22 +426,35 @@ impl MedEguiApp {
             .default_width(250.0)
             .show(ctx, |ui| {
                 ui.heading("Structures (ROIs)");
-                if ui.button("+ New Contour ROI").clicked() {
-                    let next_idx = self.summary.rois.len() + 1;
-                    let palette = [
-                        [56, 189, 248, 255],
-                        [244, 114, 182, 255],
-                        [74, 222, 128, 255],
-                        [251, 146, 60, 255],
-                    ];
-                    let color = palette[(next_idx - 1) % palette.len()];
-                    self.dispatch(EditCommand::CreateRoi {
-                        name: format!("Custom_ROI_{next_idx}"),
-                        color,
-                        rt_type: RtRoiType::Ctv,
-                        backend: RepresentationKind::Contour,
-                    });
-                }
+                ui.horizontal(|ui| {
+                    let create_palette = |idx: usize| -> [u8; 4] {
+                        let palette = [
+                            [56, 189, 248, 255],
+                            [244, 114, 182, 255],
+                            [74, 222, 128, 255],
+                            [251, 146, 60, 255],
+                        ];
+                        palette[(idx - 1) % palette.len()]
+                    };
+                    if ui.button("+ Mesh ROI").clicked() {
+                        let next_idx = self.summary.rois.len() + 1;
+                        self.dispatch(EditCommand::CreateRoi {
+                            name: format!("Mesh_ROI_{next_idx}"),
+                            color: create_palette(next_idx),
+                            rt_type: RtRoiType::Gtv,
+                            backend: RepresentationKind::Mesh,
+                        });
+                    }
+                    if ui.button("+ Contour ROI").clicked() {
+                        let next_idx = self.summary.rois.len() + 1;
+                        self.dispatch(EditCommand::CreateRoi {
+                            name: format!("Contour_ROI_{next_idx}"),
+                            color: create_palette(next_idx),
+                            rt_type: RtRoiType::Ctv,
+                            backend: RepresentationKind::Contour,
+                        });
+                    }
+                });
                 ui.separator();
 
                 let rois = self.summary.rois.clone();
@@ -465,12 +483,25 @@ impl MedEguiApp {
                             }
                         });
                         ui.indent(roi.id.0, |ui| {
-                            ui.small(format!(
-                                "vol {:.2} cc | slc {} | tri {}",
-                                roi.metrics.volume_cc,
-                                roi.metrics.slice_count,
-                                roi.metrics.triangle_count
-                            ));
+                            let d_mm = roi.detail_mm.unwrap_or(0.75);
+                            if roi.sdf_active_bricks > 0 {
+                                ui.small(format!(
+                                    "vol {:.2} cc | slc {} | tri {} | {:.2}mm brk {}",
+                                    roi.metrics.volume_cc,
+                                    roi.metrics.slice_count,
+                                    roi.metrics.triangle_count,
+                                    d_mm,
+                                    roi.sdf_active_bricks
+                                ));
+                            } else {
+                                ui.small(format!(
+                                    "vol {:.2} cc | slc {} | tri {} | {:.2}mm",
+                                    roi.metrics.volume_cc,
+                                    roi.metrics.slice_count,
+                                    roi.metrics.triangle_count,
+                                    d_mm
+                                ));
+                            }
                         });
                     }
                 });
@@ -520,6 +551,110 @@ impl MedEguiApp {
                         .text("Radius (mm)")
                         .fixed_decimals(1),
                 );
+
+                if let Some(sel_id) = self.selected_roi_id
+                    && let Some(sel) = self.summary.rois.iter().find(|r| r.id == sel_id).cloned()
+                {
+                    ui.separator();
+                    ui.heading("Sparse SDF & Surface");
+                    let mut detail_mm = sel.detail_mm.unwrap_or(0.75);
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut detail_mm, 0.35..=2.0)
+                                .text("Detail (mm)")
+                                .step_by(0.05)
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                    {
+                        self.dispatch(EditCommand::SetRoiDetail {
+                            roi_id: sel_id,
+                            detail_mm: Some(detail_mm),
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Smooth (3x)").clicked() {
+                            self.dispatch(EditCommand::SmoothMesh {
+                                roi_id: sel_id,
+                                iterations: 3,
+                                lambda: 0.45,
+                            });
+                        }
+                        if ui.button("-3 mm").clicked() {
+                            self.dispatch(EditCommand::MarginRoi {
+                                roi_id: sel_id,
+                                margin_mm: -3.0,
+                            });
+                        }
+                        if ui.button("+5 mm").clicked() {
+                            self.dispatch(EditCommand::MarginRoi {
+                                roi_id: sel_id,
+                                margin_mm: 5.0,
+                            });
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Slider::new(&mut self.margin_mm, -10.0..=15.0)
+                                .text("mm")
+                                .fixed_decimals(1),
+                        );
+                        if ui.button("Apply Margin").clicked() {
+                            self.dispatch(EditCommand::MarginRoi {
+                                roi_id: sel_id,
+                                margin_mm: self.margin_mm,
+                            });
+                        }
+                    });
+
+                    let other_candidates: Vec<_> = self
+                        .summary
+                        .rois
+                        .iter()
+                        .filter(|r| r.id != sel_id)
+                        .cloned()
+                        .collect();
+                    if !other_candidates.is_empty() {
+                        if self
+                            .boolean_other_id
+                            .is_none_or(|oid| !other_candidates.iter().any(|r| r.id == oid))
+                        {
+                            self.boolean_other_id = Some(other_candidates[0].id);
+                        }
+                        let cur_label = self
+                            .boolean_other_id
+                            .and_then(|oid| other_candidates.iter().find(|r| r.id == oid))
+                            .map_or("Select ROI", |r| r.name.as_str());
+                        egui::ComboBox::from_label("Boolean ROI")
+                            .selected_text(cur_label)
+                            .show_ui(ui, |ui| {
+                                for cand in &other_candidates {
+                                    ui.selectable_value(
+                                        &mut self.boolean_other_id,
+                                        Some(cand.id),
+                                        &cand.name,
+                                    );
+                                }
+                            });
+                        if let Some(other_id) = self.boolean_other_id {
+                            ui.horizontal(|ui| {
+                                for (op, label) in [
+                                    (BooleanOp::Union, "Union"),
+                                    (BooleanOp::Subtract, "Subtract"),
+                                    (BooleanOp::Intersect, "Intersect"),
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        self.dispatch(EditCommand::BooleanRoi {
+                                            target_roi: sel_id,
+                                            other_roi: other_id,
+                                            op,
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
 
                 ui.separator();
                 ui.heading("Slice Plane (Oblique)");

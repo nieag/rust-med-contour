@@ -102,7 +102,8 @@ impl RoiSet {
         Ok(())
     }
 
-    /// Applies `target = target <op> other` in voxel space, promoting `target` to `Voxel`.
+    /// Applies `target = target <op> other` in voxel space when both ROIs are voxel-authoritative,
+    /// or via continuous sparse-brick SDF in mesh space otherwise.
     pub fn boolean_op(
         &mut self,
         geom: &VolumeGeometry,
@@ -115,15 +116,29 @@ impl RoiSet {
                 "boolean target and other ROI must be distinct".to_string(),
             ));
         }
-        let other_mask = {
+        let both_voxel = self
+            .get(target_id)
+            .is_some_and(|r| r.authoritative == RepresentationKind::Voxel)
+            && self
+                .get(other_id)
+                .is_some_and(|r| r.authoritative == RepresentationKind::Voxel);
+        if both_voxel {
+            let other_mask = {
+                let other = self.get_mut_or_err(other_id)?;
+                other.ensure_voxel(geom)?.clone()
+            };
+            let target = self.get_mut_or_err(target_id)?;
+            return target.mutate_voxel(geom, |mask| {
+                let next = mask.boolean_op(&other_mask, op)?;
+                *mask = next;
+                Ok(())
+            });
+        }
+        let other_mesh = {
             let other = self.get_mut_or_err(other_id)?;
-            other.ensure_voxel(geom)?.clone()
+            other.ensure_mesh(geom)?.clone()
         };
         let target = self.get_mut_or_err(target_id)?;
-        target.mutate_voxel(geom, |mask| {
-            let next = mask.boolean_op(&other_mask, op)?;
-            *mask = next;
-            Ok(())
-        })
+        target.apply_boolean_with_mesh(geom, &other_mesh, op)
     }
 }
