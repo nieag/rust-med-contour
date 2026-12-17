@@ -42,6 +42,7 @@ export interface ViewState {
   oblique_tilt_y_deg: number;
   oblique_spin_z_deg: number;
   oblique_offset_mm: number;
+  show_sdf_debug?: boolean;
 }
 
 export interface CacheStatus {
@@ -71,7 +72,6 @@ export interface RoiSummary {
   authoritative: RepresentationKind;
   cache_status: CacheStatus;
   metrics: RoiMetrics;
-  detail_mm?: number | null;
   sdf_active_bricks?: number;
 }
 
@@ -105,7 +105,6 @@ export type EditCommand =
     }
   | { type: "delete_roi"; roi_id: number }
   | { type: "set_roi_visibility"; roi_id: number; visible: boolean }
-  | { type: "set_roi_detail"; roi_id: number; detail_mm: number | null }
   | { type: "convert_roi_backend"; roi_id: number; target: RepresentationKind }
   | {
       type: "paint_brush_3d";
@@ -181,6 +180,8 @@ export type EditCommand =
       show_contours: boolean;
       show_crosshair: boolean;
     }
+  | { type: "set_sdf_debug"; enabled: boolean }
+  | { type: "curvature_smooth_roi"; roi_id: number; iterations: number }
   | {
       type: "set_oblique_plane";
       enabled: boolean;

@@ -220,9 +220,13 @@ pub fn stitch_segments_2d(segments: &[([f64; 2], [f64; 2])]) -> Vec<Vec<[f64; 2]
         )
     };
 
-    let mut outgoing: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
-    for (idx, (a, _)) in segments.iter().enumerate() {
-        outgoing.entry(quantize(*a)).or_default().push(idx);
+    let mut head: HashMap<(i64, i64), usize> = HashMap::with_capacity(segments.len());
+    let mut next = vec![usize::MAX; segments.len()];
+    for (idx, (a, _)) in segments.iter().enumerate().rev() {
+        let key = quantize(*a);
+        if let Some(prev_head) = head.insert(key, idx) {
+            next[idx] = prev_head;
+        }
     }
 
     let mut used = vec![false; segments.len()];
@@ -244,10 +248,16 @@ pub fn stitch_segments_2d(segments: &[([f64; 2], [f64; 2])]) -> Vec<Vec<[f64; 2]
                 break;
             }
             pts.push(cur_pt);
-            let Some(candidates) = outgoing.get(&cur_key) else {
-                break;
-            };
-            let next_seg = candidates.iter().copied().find(|&i| !used[i]);
+            let mut next_seg = None;
+            let mut cand_opt = head.get(&cur_key).copied();
+            while let Some(cand) = cand_opt {
+                if !used[cand] {
+                    next_seg = Some(cand);
+                    break;
+                }
+                let nx = next[cand];
+                cand_opt = if nx == usize::MAX { None } else { Some(nx) };
+            }
             let Some(seg_idx) = next_seg else {
                 break;
             };

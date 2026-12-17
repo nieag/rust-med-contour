@@ -24,10 +24,6 @@ pub enum EditCommand {
         roi_id: RoiId,
         visible: bool,
     },
-    SetRoiDetail {
-        roi_id: RoiId,
-        detail_mm: Option<f64>,
-    },
     ConvertRoiBackend {
         roi_id: RoiId,
         target: RepresentationKind,
@@ -122,6 +118,13 @@ pub enum EditCommand {
         show_voxel_fill: bool,
         show_contours: bool,
         show_crosshair: bool,
+    },
+    SetSdfDebug {
+        enabled: bool,
+    },
+    CurvatureSmoothRoi {
+        roi_id: RoiId,
+        iterations: usize,
     },
     SetObliquePlane {
         enabled: bool,

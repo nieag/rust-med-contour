@@ -39,8 +39,6 @@ pub struct RoiSummary {
     pub cache_status: CacheStatus,
     pub metrics: RoiMetrics,
     #[serde(default)]
-    pub detail_mm: Option<f64>,
-    #[serde(default)]
     pub sdf_active_bricks: usize,
 }
 
@@ -151,11 +149,6 @@ impl WorkspaceSession {
             EditCommand::SetRoiVisibility { roi_id, visible } => {
                 let roi = self.rois.get_mut_or_err(*roi_id)?;
                 roi.metadata.visible = *visible;
-            }
-            EditCommand::SetRoiDetail { roi_id, detail_mm } => {
-                self.push_undo();
-                let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.set_detail_mm(*detail_mm);
             }
             EditCommand::ConvertRoiBackend { roi_id, target } => {
                 self.push_undo();
@@ -350,6 +343,14 @@ impl WorkspaceSession {
                 self.view_state.show_contours = *show_contours;
                 self.view_state.show_crosshair = *show_crosshair;
             }
+            EditCommand::SetSdfDebug { enabled } => {
+                self.view_state.show_sdf_debug = *enabled;
+            }
+            EditCommand::CurvatureSmoothRoi { roi_id, iterations } => {
+                self.push_undo();
+                let roi = self.rois.get_mut_or_err(*roi_id)?;
+                roi.apply_curvature_smooth(&geom, (*iterations).clamp(1, 20))?;
+            }
             EditCommand::SetObliquePlane {
                 enabled,
                 tilt_x_deg,
@@ -440,7 +441,6 @@ impl WorkspaceSession {
                 authoritative: roi.authoritative,
                 cache_status: roi.cache_status(),
                 metrics,
-                detail_mm: roi.metadata.detail_mm,
                 sdf_active_bricks: perf.sdf_active_bricks,
             });
         }

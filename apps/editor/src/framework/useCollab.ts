@@ -18,6 +18,7 @@ const LOCAL_ONLY_COMMANDS = new Set<EditCommand["type"]>([
   "set_window_level",
   "set_camera_3d",
   "set_display_flags",
+  "set_sdf_debug",
   "set_oblique_plane",
 ]);
 

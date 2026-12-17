@@ -6,10 +6,11 @@ use med_core::{MedError, PlaneFrame, Result, SlicePlane, VolumeGeometry};
 
 use crate::contour::{ContourBrushStroke, ContourPolygon, ContourSet, ObliqueBrushStroke};
 use crate::convert::{
-    ObliqueSlabCsgInput, SdfGridCache, SlabShape2D, apply_oblique_slab_csg_cached,
-    apply_oblique_slab_csg_from_contour, apply_sdf_boolean_op, apply_sdf_margin_mm,
-    contour_to_mesh, contour_to_voxel, mesh_to_contour, mesh_to_voxel, voxel_to_contour,
-    voxel_to_mesh,
+    MeshSliceBvh, ObliqueSlabCsgInput, SdfDebugSnapshot, SdfGridCache, SlabShape2D,
+    apply_oblique_slab_csg_cached, apply_oblique_slab_csg_from_contour, apply_sdf_boolean_op,
+    apply_sdf_curvature_smooth, apply_sdf_margin_mm, build_mesh_slice_bvh, contour_to_mesh,
+    contour_to_voxel, mesh_to_contour, mesh_to_voxel, slice_mesh_on_plane_frame_with_bvh,
+    voxel_to_contour, voxel_to_mesh,
 };
 use crate::mesh::TriangleMesh;
 use crate::types::{
@@ -78,6 +79,8 @@ pub struct RoiStructure {
     #[serde(skip)]
     sdf_cache: Option<CachedRep<SdfGridCache>>,
     #[serde(skip)]
+    slice_bvh: Option<CachedRep<MeshSliceBvh>>,
+    #[serde(skip)]
     cached_metrics: Option<(u64, u8, RoiMetrics)>,
     #[serde(skip)]
     sdf_cache_hits: usize,
@@ -103,6 +106,7 @@ impl RoiStructure {
             contour: None,
             mesh: None,
             sdf_cache: None,
+            slice_bvh: None,
             cached_metrics: None,
             sdf_cache_hits: 0,
             sdf_cache_rebuilds: 0,
@@ -144,6 +148,7 @@ impl RoiStructure {
             contour: None,
             mesh: None,
             sdf_cache: None,
+            slice_bvh: None,
             cached_metrics: None,
             sdf_cache_hits: 0,
             sdf_cache_rebuilds: 0,
@@ -164,6 +169,7 @@ impl RoiStructure {
             }),
             mesh: None,
             sdf_cache: None,
+            slice_bvh: None,
             cached_metrics: None,
             sdf_cache_hits: 0,
             sdf_cache_rebuilds: 0,
@@ -184,6 +190,7 @@ impl RoiStructure {
                 data: Arc::new(mesh),
             }),
             sdf_cache: None,
+            slice_bvh: None,
             cached_metrics: None,
             sdf_cache_hits: 0,
             sdf_cache_rebuilds: 0,
@@ -202,18 +209,10 @@ impl RoiStructure {
         }
     }
 
-    /// Sets the per-ROI sparse SDF voxel spacing (`0.25..=3.0 mm`, or `None` for default `0.75 mm`).
-    pub fn set_detail_mm(&mut self, detail_mm: Option<f64>) {
-        let normalized = detail_mm.map(|d| d.clamp(0.25, 3.0));
-        if self.metadata.detail_mm != normalized {
-            self.metadata.detail_mm = normalized;
-            self.sdf_cache = None;
-        }
-    }
-
     /// Drops transient editing caches so undo snapshots do not alias live buffers.
     pub fn strip_transient_caches(&mut self) {
         self.sdf_cache = None;
+        self.slice_bvh = None;
     }
 
     /// Returns freshness of each backend cache relative to `self.generation`.
@@ -544,10 +543,7 @@ impl RoiStructure {
         let a_uv = stroke
             .prev_lps
             .map_or(c_uv, |prev| stroke.frame.lps_to_uv_mm(prev));
-        let detail = self.metadata.effective_detail_mm();
-        let half_t = (stroke.frame.slice_step_mm * 0.65)
-            .max(detail * 1.5)
-            .max(0.75);
+        let half_t = (stroke.frame.slice_step_mm * 0.65).max(0.75);
         self.apply_slab_csg(
             geom,
             &ObliqueSlabCsgInput {
@@ -559,7 +555,6 @@ impl RoiStructure {
                 },
                 half_thickness_mm: half_t,
                 erase: stroke.erase,
-                detail_mm: detail,
             },
         )
     }
@@ -604,8 +599,7 @@ impl RoiStructure {
         }
 
         let clip_uv: Vec<[f64; 2]> = points_lps.iter().map(|&p| frame.lps_to_uv_mm(p)).collect();
-        let detail = self.metadata.effective_detail_mm();
-        let half_t = (frame.slice_step_mm * 0.65).max(detail * 1.5).max(0.75);
+        let half_t = (frame.slice_step_mm * 0.65).max(0.75);
         self.apply_slab_csg(
             geom,
             &ObliqueSlabCsgInput {
@@ -613,7 +607,6 @@ impl RoiStructure {
                 shape: SlabShape2D::Polygon(&clip_uv),
                 half_thickness_mm: half_t,
                 erase: false,
-                detail_mm: detail,
             },
         )
     }
@@ -701,9 +694,8 @@ impl RoiStructure {
                 Ok(())
             });
         }
-        let detail = self.metadata.effective_detail_mm();
         let src_mesh = self.ensure_mesh(geom)?.clone();
-        let (next_mesh, grid) = apply_sdf_margin_mm(&src_mesh, margin_mm, detail)?;
+        let (next_mesh, grid) = apply_sdf_margin_mm(&src_mesh, margin_mm)?;
         self.generation += 1;
         self.authoritative = RepresentationKind::Mesh;
         self.mesh = Some(CachedRep {
@@ -728,9 +720,8 @@ impl RoiStructure {
         other_mesh: &TriangleMesh,
         op: BooleanOp,
     ) -> Result<()> {
-        let detail = self.metadata.effective_detail_mm();
         let self_mesh = self.ensure_mesh(geom)?.clone();
-        let (next_mesh, grid) = apply_sdf_boolean_op(&self_mesh, other_mesh, op, detail)?;
+        let (next_mesh, grid) = apply_sdf_boolean_op(&self_mesh, other_mesh, op)?;
         self.generation += 1;
         self.authoritative = RepresentationKind::Mesh;
         self.mesh = Some(CachedRep {
@@ -912,5 +903,114 @@ impl RoiStructure {
         }
         self.cached_metrics = Some((self.generation, final_flags, metrics));
         Ok(metrics)
+    }
+
+    /// Applies OpenVDB-style volume-preserving mean-curvature smoothing in sparse SDF space.
+    pub fn apply_curvature_smooth(
+        &mut self,
+        geom: &VolumeGeometry,
+        iterations: usize,
+    ) -> Result<()> {
+        let current_gen = self.generation;
+        let cached_grid = self
+            .sdf_cache
+            .as_ref()
+            .filter(|c| c.generation == current_gen)
+            .map(|c| c.data.as_ref().clone());
+        let (next_mesh, next_grid) = if let Some(mut grid) = cached_grid {
+            self.sdf_cache_hits += 1;
+            grid.apply_curvature_smooth(iterations);
+            (grid.extract_mesh(), grid)
+        } else {
+            let src_mesh = self.ensure_mesh(geom)?.clone();
+            self.sdf_cache_rebuilds += 1;
+            apply_sdf_curvature_smooth(&src_mesh, iterations)?
+        };
+        self.generation += 1;
+        self.authoritative = RepresentationKind::Mesh;
+        self.mesh = Some(CachedRep {
+            generation: self.generation,
+            data: Arc::new(next_mesh),
+        });
+        self.sdf_cache = Some(CachedRep {
+            generation: self.generation,
+            data: Arc::new(next_grid),
+        });
+        self.slice_bvh = None;
+        self.voxel = None;
+        self.contour = None;
+        self.cached_metrics = None;
+        Ok(())
+    }
+
+    /// Slices the authoritative/derived `TriangleMesh` on an orthogonal slice using a cached AABB BVH.
+    pub fn slice_mesh_on_plane_cached(
+        &mut self,
+        geom: &VolumeGeometry,
+        plane: SlicePlane,
+        slice_index: usize,
+    ) -> Result<Vec<Vec<[f64; 3]>>> {
+        if slice_index >= plane.slice_count(geom.dims) {
+            return Ok(Vec::new());
+        }
+        let frame = PlaneFrame::from_orthogonal(geom, plane, slice_index);
+        self.slice_mesh_on_plane_frame_cached(geom, &frame)
+    }
+
+    /// Slices the authoritative/derived `TriangleMesh` on any oriented `PlaneFrame` using a cached AABB BVH.
+    pub fn slice_mesh_on_plane_frame_cached(
+        &mut self,
+        geom: &VolumeGeometry,
+        frame: &PlaneFrame,
+    ) -> Result<Vec<Vec<[f64; 3]>>> {
+        let _ = self.ensure_mesh(geom)?;
+        let current_gen = self.generation;
+        let mesh = self
+            .mesh
+            .as_ref()
+            .filter(|c| c.generation == current_gen)
+            .map(|c| Arc::clone(&c.data))
+            .ok_or_else(|| MedError::ConversionFailed("mesh cache missing".into()))?;
+        if mesh.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bvh_fresh = self
+            .slice_bvh
+            .as_ref()
+            .is_some_and(|c| c.generation == current_gen);
+        if !bvh_fresh {
+            let bvh = build_mesh_slice_bvh(&mesh);
+            self.slice_bvh = Some(CachedRep {
+                generation: current_gen,
+                data: Arc::new(bvh),
+            });
+        }
+        let bvh = self
+            .slice_bvh
+            .as_ref()
+            .ok_or_else(|| MedError::ConversionFailed("slice BVH missing".into()))?;
+        Ok(slice_mesh_on_plane_frame_with_bvh(&mesh, &bvh.data, frame))
+    }
+
+    /// Returns a 3D/2D sparse SDF debug snapshot, lazily populating `sdf_cache` if needed.
+    pub fn ensure_sdf_debug_snapshot(&mut self, geom: &VolumeGeometry) -> Result<SdfDebugSnapshot> {
+        let current_gen = self.generation;
+        if let Some(ref c) = self.sdf_cache
+            && c.generation == current_gen
+        {
+            return Ok(c.data.debug_snapshot());
+        }
+        let mesh = self.ensure_mesh(geom)?.clone();
+        if mesh.is_empty() {
+            return Ok(SdfDebugSnapshot::default());
+        }
+        let grid = SdfGridCache::from_mesh(&mesh);
+        let snapshot = grid.debug_snapshot();
+        self.sdf_cache_rebuilds += 1;
+        self.sdf_cache = Some(CachedRep {
+            generation: current_gen,
+            data: Arc::new(grid),
+        });
+        Ok(snapshot)
     }
 }

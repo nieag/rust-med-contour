@@ -9,7 +9,7 @@ use med_app::{EditCommand, SessionSummary, WorkspaceSession};
 use med_core::SlicePlane;
 use med_io::PhantomKind;
 use med_render::{GpuContext, RenderSurfaceDesc, ViewportRenderer, ViewportTarget};
-use med_roi::{BooleanOp, RepresentationKind, RoiId, RtRoiType};
+use med_roi::{BooleanOp, RepresentationKind, RoiId, RtRoiType, SdfDebugBoxKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolMode {
@@ -43,6 +43,19 @@ struct QuadTarget {
     tex_id: egui::TextureId,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct SdfDebugCounts {
+    macro_tiles: usize,
+    solid_inside: usize,
+    l0: usize,
+    l1: usize,
+    l2: usize,
+    dirty: usize,
+    sharp_normals: usize,
+    total_normals: usize,
+    finest_mm: f32,
+}
+
 struct MedEguiApp {
     session: WorkspaceSession,
     summary: SessionSummary,
@@ -60,6 +73,9 @@ struct MedEguiApp {
     last_render_ms: f64,
     status_msg: Option<String>,
     drag: DragState,
+    scroll_accum: f32,
+    scroll_pane: Option<u8>,
+    sdf_debug_cache: Option<(RoiId, u64, SdfDebugCounts)>,
 }
 
 fn create_quad_texture(
@@ -141,6 +157,9 @@ impl MedEguiApp {
             last_render_ms: 0.0,
             status_msg: None,
             drag: DragState::default(),
+            scroll_accum: 0.0,
+            scroll_pane: None,
+            sdf_debug_cache: None,
         })
     }
 
@@ -401,6 +420,10 @@ impl MedEguiApp {
                         show_crosshair: vs.show_crosshair,
                     });
                 }
+                let mut sdf_debug = self.session.view_state.show_sdf_debug;
+                if ui.checkbox(&mut sdf_debug, "SDF Debug (3D)").changed() {
+                    self.dispatch(EditCommand::SetSdfDebug { enabled: sdf_debug });
+                }
 
                 ui.separator();
                 let stats = self.renderer.cache_stats();
@@ -483,23 +506,20 @@ impl MedEguiApp {
                             }
                         });
                         ui.indent(roi.id.0, |ui| {
-                            let d_mm = roi.detail_mm.unwrap_or(0.75);
                             if roi.sdf_active_bricks > 0 {
                                 ui.small(format!(
-                                    "vol {:.2} cc | slc {} | tri {} | {:.2}mm brk {}",
+                                    "vol {:.2} cc | slc {} | tri {} | octree brk {}",
                                     roi.metrics.volume_cc,
                                     roi.metrics.slice_count,
                                     roi.metrics.triangle_count,
-                                    d_mm,
                                     roi.sdf_active_bricks
                                 ));
                             } else {
                                 ui.small(format!(
-                                    "vol {:.2} cc | slc {} | tri {} | {:.2}mm",
+                                    "vol {:.2} cc | slc {} | tri {} | adaptive",
                                     roi.metrics.volume_cc,
                                     roi.metrics.slice_count,
-                                    roi.metrics.triangle_count,
-                                    d_mm
+                                    roi.metrics.triangle_count
                                 ));
                             }
                         });
@@ -553,31 +573,22 @@ impl MedEguiApp {
                 );
 
                 if let Some(sel_id) = self.selected_roi_id
-                    && let Some(sel) = self.summary.rois.iter().find(|r| r.id == sel_id).cloned()
+                    && self.summary.rois.iter().any(|r| r.id == sel_id)
                 {
                     ui.separator();
-                    ui.heading("Sparse SDF & Surface");
-                    let mut detail_mm = sel.detail_mm.unwrap_or(0.75);
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut detail_mm, 0.35..=2.0)
-                                .text("Detail (mm)")
-                                .step_by(0.05)
-                                .fixed_decimals(2),
-                        )
-                        .changed()
-                    {
-                        self.dispatch(EditCommand::SetRoiDetail {
-                            roi_id: sel_id,
-                            detail_mm: Some(detail_mm),
-                        });
-                    }
+                    ui.heading("Adaptive Octree SDF & Surface");
                     ui.horizontal(|ui| {
                         if ui.button("Smooth (3x)").clicked() {
                             self.dispatch(EditCommand::SmoothMesh {
                                 roi_id: sel_id,
                                 iterations: 3,
                                 lambda: 0.45,
+                            });
+                        }
+                        if ui.button("Curv Smooth").clicked() {
+                            self.dispatch(EditCommand::CurvatureSmoothRoi {
+                                roi_id: sel_id,
+                                iterations: 3,
                             });
                         }
                         if ui.button("-3 mm").clicked() {
@@ -733,6 +744,83 @@ impl MedEguiApp {
                     });
                 }
 
+                if self.session.view_state.show_sdf_debug {
+                    ui.separator();
+                    ui.heading("SDF Debug Legend");
+                    for (r, g, b, label) in [
+                        (56, 189, 248, "L0 Coarse 1.6mm (12.8mm)"),
+                        (166, 140, 250, "L1 Medium 0.8mm (6.4mm)"),
+                        (250, 191, 36, "L2 Fine 0.4mm (3.2mm)"),
+                        (255, 107, 46, "Dirty Recent Edit"),
+                        (38, 115, 217, "Solid Inside Brick"),
+                        (115, 140, 173, "MacroTile (25.6mm)"),
+                        (255, 209, 46, "QEF Sharp Normal"),
+                        (51, 224, 166, "Smooth Hermite Normal"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(egui::Color32::from_rgb(r, g, b), "■");
+                            ui.small(label);
+                        });
+                    }
+                    if let Some(sel_id) = self.selected_roi_id {
+                        let geom = self.session.volume.geometry.clone();
+                        let cur_gen = self
+                            .session
+                            .rois
+                            .get(sel_id)
+                            .map(|r| r.generation)
+                            .unwrap_or(0);
+                        let cache_hit = self
+                            .sdf_debug_cache
+                            .is_some_and(|(id, g, _)| id == sel_id && g == cur_gen);
+                        if !cache_hit
+                            && let Ok(roi) = self.session.rois.get_mut_or_err(sel_id)
+                            && let Ok(snap) = roi.ensure_sdf_debug_snapshot(&geom)
+                        {
+                            let mut counts = SdfDebugCounts {
+                                l0: snap.l0_bricks,
+                                l1: snap.l1_bricks,
+                                l2: snap.l2_bricks,
+                                finest_mm: snap.spacing_mm as f32,
+                                total_normals: snap.normals.len(),
+                                sharp_normals: snap
+                                    .normals
+                                    .iter()
+                                    .filter(|n| n.is_qef_sharp)
+                                    .count(),
+                                ..Default::default()
+                            };
+                            for b in &snap.boxes {
+                                match b.kind {
+                                    SdfDebugBoxKind::MacroTile => counts.macro_tiles += 1,
+                                    SdfDebugBoxKind::SolidInside => counts.solid_inside += 1,
+                                    SdfDebugBoxKind::DirtyRecent => counts.dirty += 1,
+                                    SdfDebugBoxKind::NarrowBandL0
+                                    | SdfDebugBoxKind::NarrowBandL1
+                                    | SdfDebugBoxKind::NarrowBandL2 => {}
+                                }
+                            }
+                            self.sdf_debug_cache = Some((sel_id, roi.generation, counts));
+                        }
+                        if let Some((id, _, c)) = self.sdf_debug_cache
+                            && id == sel_id
+                        {
+                            ui.monospace(format!(
+                                "fin:{:.1}mm L0:{} L1:{} L2:{} d:{}\nin:{} mac:{} qef:{}/{}",
+                                c.finest_mm,
+                                c.l0,
+                                c.l1,
+                                c.l2,
+                                c.dirty,
+                                c.solid_inside,
+                                c.macro_tiles,
+                                c.sharp_normals,
+                                c.total_normals
+                            ));
+                        }
+                    }
+                }
+
                 ui.separator();
                 let ch = self.session.view_state.crosshair_ijk;
                 ui.monospace(format!("Crosshair IJK: [{}, {}, {}]", ch[0], ch[1], ch[2]));
@@ -819,23 +907,65 @@ impl MedEguiApp {
                     self.drag = DragState::default();
                 }
 
-                if response.hovered() {
-                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                    if scroll.abs() > 0.5
-                        && let Some(pos) = pointer_pos
+                if response.hovered()
+                    && let Some(pos) = pointer_pos
+                {
+                    let (nx, ny) = to_norm(pos);
+                    let pane: u8 = if nx >= 0.5 && ny >= 0.5 {
+                        3
+                    } else if nx < 0.5 && ny < 0.5 {
+                        0
+                    } else if nx >= 0.5 && ny < 0.5 {
+                        1
+                    } else {
+                        2
+                    };
+                    if self.scroll_pane != Some(pane) {
+                        self.scroll_accum = 0.0;
+                        self.scroll_pane = Some(pane);
+                    }
+                    let (wheel_lines, wheel_points) = ui.input(|i| {
+                        let mut lines = 0.0_f32;
+                        let mut points = 0.0_f32;
+                        for ev in &i.events {
+                            if let egui::Event::MouseWheel { unit, delta, .. } = ev {
+                                match unit {
+                                    egui::MouseWheelUnit::Line => lines += delta.y,
+                                    egui::MouseWheelUnit::Page => lines += delta.y * 3.0,
+                                    egui::MouseWheelUnit::Point => points += delta.y,
+                                }
+                            }
+                        }
+                        (lines, points)
+                    });
+                    if wheel_points != 0.0
+                        && self.scroll_accum != 0.0
+                        && wheel_points.signum() != self.scroll_accum.signum()
                     {
-                        let (nx, ny) = to_norm(pos);
-                        let step: isize = if scroll < 0.0 { 1 } else { -1 };
+                        self.scroll_accum = 0.0;
+                    }
+                    self.scroll_accum += wheel_points;
+                    let mut steps = -(wheel_lines.round() as isize);
+                    while self.scroll_accum >= 24.0 {
+                        self.scroll_accum -= 24.0;
+                        steps -= 1;
+                    }
+                    while self.scroll_accum <= -24.0 {
+                        self.scroll_accum += 24.0;
+                        steps += 1;
+                    }
+                    steps = steps.clamp(-8, 8);
+                    if steps != 0 {
                         let vs = &self.session.view_state;
                         let [ci, cj, ck] = vs.crosshair_ijk;
                         let [dx, dy, dz] = self.session.volume.geometry.dims;
-                        if nx >= 0.5 && ny >= 0.5 {
+                        if pane == 3 {
                             self.dispatch(EditCommand::SetCamera3D {
                                 yaw: vs.camera_yaw,
                                 pitch: vs.camera_pitch,
-                                distance: vs.camera_distance + (step as f32) * 18.0,
+                                distance: vs.camera_distance + (steps as f32) * 18.0,
                             });
-                        } else if nx < 0.5 && ny < 0.5 && vs.oblique_enabled {
+                        } else if pane == 0 && vs.oblique_enabled {
                             let sp = self.session.volume.geometry.spacing_mm;
                             let min_sp = sp[0].min(sp[1]).min(sp[2]);
                             self.dispatch(EditCommand::SetObliquePlane {
@@ -843,17 +973,17 @@ impl MedEguiApp {
                                 tilt_x_deg: vs.oblique_tilt_x_deg,
                                 tilt_y_deg: vs.oblique_tilt_y_deg,
                                 spin_z_deg: vs.oblique_spin_z_deg,
-                                offset_mm: (vs.oblique_offset_mm + (step as f64) * min_sp)
+                                offset_mm: (vs.oblique_offset_mm + (steps as f64) * min_sp)
                                     .clamp(-150.0, 150.0),
                             });
-                        } else if nx < 0.5 && ny < 0.5 {
-                            let nk = (ck as isize + step).clamp(0, (dz - 1) as isize) as usize;
+                        } else if pane == 0 {
+                            let nk = (ck as isize + steps).clamp(0, (dz - 1) as isize) as usize;
                             self.dispatch(EditCommand::SetCrosshair { ijk: [ci, cj, nk] });
-                        } else if nx >= 0.5 && ny < 0.5 {
-                            let nj = (cj as isize + step).clamp(0, (dy - 1) as isize) as usize;
+                        } else if pane == 1 {
+                            let nj = (cj as isize + steps).clamp(0, (dy - 1) as isize) as usize;
                             self.dispatch(EditCommand::SetCrosshair { ijk: [ci, nj, ck] });
                         } else {
-                            let ni = (ci as isize + step).clamp(0, (dx - 1) as isize) as usize;
+                            let ni = (ci as isize + steps).clamp(0, (dx - 1) as isize) as usize;
                             self.dispatch(EditCommand::SetCrosshair { ijk: [ni, cj, ck] });
                         }
                     }
@@ -907,7 +1037,11 @@ impl MedEguiApp {
             (
                 rect.center().x + 10.0,
                 rect.center().y + 8.0,
-                "3D SURFACE NETS".to_string(),
+                if vs.show_sdf_debug {
+                    "3D SDF DEBUG (DUAL CONTOURING)".to_string()
+                } else {
+                    "3D DUAL CONTOURING".to_string()
+                },
             ),
         ];
         let badge_bg = egui::Color32::from_rgba_unmultiplied(15, 23, 42, 210);
@@ -926,49 +1060,15 @@ impl MedEguiApp {
         {
             let nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
             let ny = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0) as f64;
-            if !(nx >= 0.5 && ny >= 0.5) {
-                if self.tool != ToolMode::Crosshair {
-                    let radius_px = self.compute_ring_radius_px(rect.size(), nx, ny);
-                    let stroke_col = match self.tool {
-                        ToolMode::Eraser => egui::Color32::from_rgb(248, 113, 113),
-                        ToolMode::Deform => egui::Color32::from_rgb(192, 132, 252),
-                        ToolMode::Brush => egui::Color32::from_rgb(251, 191, 36),
-                        ToolMode::Crosshair => egui::Color32::TRANSPARENT,
-                    };
-                    painter.circle_stroke(pos, radius_px, egui::Stroke::new(1.5, stroke_col));
-                } else if self.drag.mode == Some(DragKind::MprTool) {
-                    let q_rect = if nx < 0.5 && ny < 0.5 {
-                        egui::Rect::from_min_max(rect.min, rect.center())
-                    } else if nx >= 0.5 && ny < 0.5 {
-                        egui::Rect::from_min_max(
-                            egui::pos2(rect.center().x, rect.top()),
-                            egui::pos2(rect.right(), rect.center().y),
-                        )
-                    } else {
-                        egui::Rect::from_min_max(
-                            egui::pos2(rect.left(), rect.center().y),
-                            egui::pos2(rect.center().x, rect.bottom()),
-                        )
-                    };
-                    let guide = egui::Stroke::new(
-                        1.0,
-                        egui::Color32::from_rgba_unmultiplied(45, 212, 191, 150),
-                    );
-                    painter.line_segment(
-                        [
-                            egui::pos2(q_rect.left(), pos.y),
-                            egui::pos2(q_rect.right(), pos.y),
-                        ],
-                        guide,
-                    );
-                    painter.line_segment(
-                        [
-                            egui::pos2(pos.x, q_rect.top()),
-                            egui::pos2(pos.x, q_rect.bottom()),
-                        ],
-                        guide,
-                    );
-                }
+            if !(nx >= 0.5 && ny >= 0.5) && self.tool != ToolMode::Crosshair {
+                let radius_px = self.compute_ring_radius_px(rect.size(), nx, ny);
+                let stroke_col = match self.tool {
+                    ToolMode::Eraser => egui::Color32::from_rgb(248, 113, 113),
+                    ToolMode::Deform => egui::Color32::from_rgb(192, 132, 252),
+                    ToolMode::Brush => egui::Color32::from_rgb(251, 191, 36),
+                    ToolMode::Crosshair => egui::Color32::TRANSPARENT,
+                };
+                painter.circle_stroke(pos, radius_px, egui::Stroke::new(1.5, stroke_col));
             }
         }
     }

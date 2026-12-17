@@ -4,7 +4,7 @@ use glam::Vec3;
 use wgpu::util::DeviceExt;
 
 use med_core::{Result, VolumeGeometry};
-use med_roi::RoiSet;
+use med_roi::{RoiSet, SdfDebugBoxKind, SdfDebugSnapshot};
 
 use crate::context::GpuContext;
 use crate::renderer::ViewState;
@@ -19,6 +19,7 @@ pub struct MeshFrame<'a> {
 struct CachedMeshGpu {
     generation: u64,
     color: [u8; 4],
+    translucent: bool,
     buffers: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
 }
 
@@ -232,12 +233,15 @@ impl MeshPass {
         self.roi_buffers
             .retain(|id, _| rois.rois.iter().any(|r| r.id.0 == *id));
 
+        let mesh_alpha = if vs.show_sdf_debug { 0.50 } else { 0.96 };
         for roi in &mut rois.rois {
             if !roi.metadata.visible {
                 continue;
             }
             let cached = self.roi_buffers.get(&roi.id.0).is_some_and(|entry| {
-                entry.generation == roi.generation && entry.color == roi.metadata.color
+                entry.generation == roi.generation
+                    && entry.color == roi.metadata.color
+                    && entry.translucent == vs.show_sdf_debug
             });
             if cached {
                 self.gpu_hits += 1;
@@ -249,7 +253,7 @@ impl MeshPass {
                 color[0] as f32 / 255.0,
                 color[1] as f32 / 255.0,
                 color[2] as f32 / 255.0,
-                0.96,
+                mesh_alpha,
             ];
             let generation = roi.generation;
             let roi_id = roi.id.0;
@@ -280,17 +284,40 @@ impl MeshPass {
                 CachedMeshGpu {
                     generation,
                     color,
+                    translucent: vs.show_sdf_debug,
                     buffers,
                 },
             );
         }
 
-        let line_verts = build_bbox_and_crosshair_lines(geom, vs.crosshair_ijk, vs.show_crosshair);
-        let line_vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mesh-line-vbuf"),
-            contents: bytemuck::cast_slice(&line_verts),
+        let mut back_lines =
+            build_bbox_and_crosshair_lines(geom, vs.crosshair_ijk, vs.show_crosshair);
+        let mut front_lines: Vec<[f32; 10]> = Vec::new();
+        if vs.show_sdf_debug {
+            for roi in &mut rois.rois {
+                if !roi.metadata.visible {
+                    continue;
+                }
+                let snap: SdfDebugSnapshot = roi.ensure_sdf_debug_snapshot(geom)?;
+                append_sdf_debug_lines(&snap, &mut back_lines, &mut front_lines);
+            }
+        }
+        let back_vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("mesh-back-line-vbuf"),
+            contents: bytemuck::cast_slice(&back_lines),
             usage: wgpu::BufferUsages::VERTEX,
         });
+        let front_vbuf = if front_lines.is_empty() {
+            None
+        } else {
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("mesh-front-line-vbuf"),
+                    contents: bytemuck::cast_slice(&front_lines),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+            )
+        };
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("mesh-render-pass"),
@@ -319,8 +346,8 @@ impl MeshPass {
         pass.set_bind_group(0, &self.bind_group, &[]);
 
         pass.set_pipeline(&self.line_pipeline);
-        pass.set_vertex_buffer(0, line_vbuf.slice(..));
-        pass.draw(0..line_verts.len() as u32, 0..1);
+        pass.set_vertex_buffer(0, back_vbuf.slice(..));
+        pass.draw(0..back_lines.len() as u32, 0..1);
 
         pass.set_pipeline(&self.mesh_pipeline);
         for roi in &rois.rois {
@@ -336,23 +363,24 @@ impl MeshPass {
             }
         }
 
+        if let Some(ref fvbuf) = front_vbuf {
+            pass.set_pipeline(&self.line_pipeline);
+            pass.set_vertex_buffer(0, fvbuf.slice(..));
+            pass.draw(0..front_lines.len() as u32, 0..1);
+        }
+
         Ok(())
     }
 }
 
-fn build_bbox_and_crosshair_lines(
-    geom: &VolumeGeometry,
-    crosshair_ijk: [usize; 3],
-    show_crosshair: bool,
-) -> Vec<[f32; 10]> {
-    let (bmin, bmax) = geom.bounding_box_lps();
-    let x0 = bmin[0] as f32;
-    let y0 = bmin[1] as f32;
-    let z0 = bmin[2] as f32;
-    let x1 = bmax[0] as f32;
-    let y1 = bmax[1] as f32;
-    let z1 = bmax[2] as f32;
-
+fn push_wire_box(
+    verts: &mut Vec<[f32; 10]>,
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+    col: [f32; 4],
+) {
+    let [x0, y0, z0] = bmin;
+    let [x1, y1, z1] = bmax;
     let corners = [
         [x0, y0, z0],
         [x1, y0, z0],
@@ -377,19 +405,88 @@ fn build_bbox_and_crosshair_lines(
         (2, 6),
         (3, 7),
     ];
-
-    let mut verts = Vec::with_capacity(32);
-    let box_col = [0.22, 0.30, 0.40, 0.55];
     for (a, b) in edges {
         let pa = corners[a];
         let pb = corners[b];
         verts.push([
-            pa[0], pa[1], pa[2], 0.0, 0.0, 0.0, box_col[0], box_col[1], box_col[2], box_col[3],
+            pa[0], pa[1], pa[2], 0.0, 0.0, 0.0, col[0], col[1], col[2], col[3],
         ]);
         verts.push([
-            pb[0], pb[1], pb[2], 0.0, 0.0, 0.0, box_col[0], box_col[1], box_col[2], box_col[3],
+            pb[0], pb[1], pb[2], 0.0, 0.0, 0.0, col[0], col[1], col[2], col[3],
         ]);
     }
+}
+
+fn append_sdf_debug_lines(
+    snap: &SdfDebugSnapshot,
+    back_lines: &mut Vec<[f32; 10]>,
+    front_lines: &mut Vec<[f32; 10]>,
+) {
+    for b in &snap.boxes {
+        match b.kind {
+            SdfDebugBoxKind::SolidInside => {
+                push_wire_box(back_lines, b.min_lps, b.max_lps, [0.15, 0.45, 0.85, 0.32]);
+            }
+            SdfDebugBoxKind::MacroTile => {
+                push_wire_box(front_lines, b.min_lps, b.max_lps, [0.45, 0.55, 0.68, 0.22]);
+            }
+            SdfDebugBoxKind::NarrowBandL0 => {
+                push_wire_box(front_lines, b.min_lps, b.max_lps, [0.22, 0.74, 0.97, 0.55]);
+            }
+            SdfDebugBoxKind::NarrowBandL1 => {
+                push_wire_box(front_lines, b.min_lps, b.max_lps, [0.65, 0.55, 0.98, 0.68]);
+            }
+            SdfDebugBoxKind::NarrowBandL2 => {
+                push_wire_box(front_lines, b.min_lps, b.max_lps, [0.98, 0.75, 0.14, 0.88]);
+            }
+            SdfDebugBoxKind::DirtyRecent => {
+                push_wire_box(front_lines, b.min_lps, b.max_lps, [1.0, 0.42, 0.18, 0.96]);
+            }
+        }
+    }
+
+    for n in &snap.normals {
+        let col = if n.is_qef_sharp {
+            [1.0, 0.82, 0.18, 0.95]
+        } else {
+            [0.20, 0.88, 0.65, 0.72]
+        };
+        let o = n.origin_lps;
+        let t = n.tip_lps;
+        let dx = t[0] - o[0];
+        let dy = t[1] - o[1];
+        let dz = t[2] - o[2];
+        front_lines.push([
+            o[0] + dx * 0.06,
+            o[1] + dy * 0.06,
+            o[2] + dz * 0.06,
+            0.0,
+            0.0,
+            0.0,
+            col[0],
+            col[1],
+            col[2],
+            col[3],
+        ]);
+        front_lines.push([
+            t[0], t[1], t[2], 0.0, 0.0, 0.0, col[0], col[1], col[2], col[3],
+        ]);
+    }
+}
+
+fn build_bbox_and_crosshair_lines(
+    geom: &VolumeGeometry,
+    crosshair_ijk: [usize; 3],
+    show_crosshair: bool,
+) -> Vec<[f32; 10]> {
+    let (bmin, bmax) = geom.bounding_box_lps();
+    let mut verts = Vec::with_capacity(32);
+    push_wire_box(
+        &mut verts,
+        [bmin[0] as f32, bmin[1] as f32, bmin[2] as f32],
+        [bmax[0] as f32, bmax[1] as f32, bmax[2] as f32],
+        [0.22, 0.30, 0.40, 0.55],
+    );
 
     if show_crosshair {
         let ch = geom.ijk_to_lps([

@@ -4,7 +4,7 @@
     "mpr_navigation": {
       "summary": "Synchronized Axial, Coronal, Sagittal, and arbitrary oblique PlaneFrame MPR slicing with cut-plane indicators, Window/Level presets, and LPS/IJK picking.",
       "crates": ["med-core", "med-render", "med-app", "med-wasm"],
-      "commands": ["set_crosshair", "set_window_level", "set_display_flags", "set_oblique_plane"],
+      "commands": ["set_crosshair", "set_window_level", "set_display_flags", "set_sdf_debug", "set_oblique_plane"],
       "mcp_tools": ["get_session_state", "dispatch_command", "render_viewport", "set_oblique_plane"],
       "ui_files": [
         "apps/editor/src/features/chrome/TopBar.tsx",
@@ -50,13 +50,13 @@
     "mesh_editing": {
       "summary": "3D Surface Nets extraction, shrink-free Taubin smoothing, 2D-plane-driven 3D Deform tool with real-time orthogonal mesh slicing, and orbit 3D viewport.",
       "crates": ["med-roi", "med-render", "med-app"],
-      "commands": ["deform_mesh", "smooth_mesh", "sculpt_mesh", "set_camera_3d", "set_roi_detail"],
+      "commands": ["deform_mesh", "smooth_mesh", "curvature_smooth_roi", "sculpt_mesh", "set_camera_3d"],
       "mcp_tools": ["deform_mesh", "smooth_mesh", "sculpt_mesh", "render_viewport"],
       "ui_files": [
         "apps/editor/src/features/viewport/QuadViewport.tsx",
         "apps/editor/src/features/tools/ToolPalette.tsx"
       ],
-      "qa_checks": ["multi_backend_workflow_and_undo", "mesh_contour_voxel_dice"]
+      "qa_checks": ["multi_backend_workflow_and_undo", "mesh_contour_voxel_dice", "sdf_debug_3d_dual_contouring"]
     },
     "medical_io": {
       "summary": "Synthetic CT phantoms, NIfTI-1 (.nii/.nii.gz) with RAS<->LPS sform, and DICOM CT/RTSTRUCT Part 10 round-trip.",
@@ -96,7 +96,8 @@
         "nifti_rtstruct_roundtrip",
         "decoupled_smooth_slicing",
         "oblique_plane_and_mesh_bridge",
-        "oblique_cross_plane_stability"
+        "oblique_cross_plane_stability",
+        "sdf_debug_3d_dual_contouring"
       ]
     },
     "vault_cas_storage": {
@@ -195,7 +196,8 @@
         "pelvic_bone_untouched_lobe_drift",
         "render_cache_hit_rates",
         "sparse_large_350mm_brush_drag",
-        "sparse_sdf_brick_sparsity_350mm"
+        "sparse_sdf_brick_sparsity_350mm",
+        "bvh_culled_slice_large_350mm_3_planes"
       ]
     }
   }

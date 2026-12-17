@@ -3,9 +3,10 @@ use std::collections::HashMap;
 use med_core::{PlaneFrame, SlicePlane, VolumeGeometry};
 use med_roi::{
     BooleanOp, ContourBrushStroke, ContourPolygon, ContourSet, ObliqueBrushStroke,
-    RepresentationKind, RoiId, RoiMetadata, RoiSet, RoiStructure, RtRoiType, TriangleMesh,
-    VoxelMask, contour_to_mesh, contour_to_voxel, mesh_to_contour, mesh_to_voxel,
-    slice_mesh_on_plane, slice_mesh_on_plane_frame, voxel_to_contour, voxel_to_mesh,
+    RepresentationKind, RoiId, RoiMetadata, RoiSet, RoiStructure, RtRoiType, SdfDebugBoxKind,
+    SparseSdfGrid, TriangleMesh, VoxelMask, build_mesh_slice_bvh, contour_to_mesh,
+    contour_to_voxel, mesh_to_contour, mesh_to_voxel, slice_mesh_on_plane,
+    slice_mesh_on_plane_frame, slice_mesh_on_plane_frame_with_bvh, voxel_to_contour, voxel_to_mesh,
 };
 
 fn sphere_geom() -> med_core::Result<VolumeGeometry> {
@@ -860,8 +861,7 @@ fn make_box_mesh(bmin: [f32; 3], bmax: [f32; 3], div: [usize; 3]) -> TriangleMes
 fn sparse_sdf_large_350mm_organ_keeps_fine_detail_and_zero_drift() -> med_core::Result<()> {
     let geom = sphere_geom()?;
     let bar = make_box_mesh([-175.0, -24.0, -24.0], [175.0, 24.0, 24.0], [36, 6, 6]);
-    let mut meta = RoiMetadata::new("LargeBar350mm", [56, 189, 248, 255], RtRoiType::External);
-    meta.detail_mm = Some(0.75);
+    let meta = RoiMetadata::new("LargeBar350mm", [56, 189, 248, 255], RtRoiType::External);
     let mut roi = RoiStructure::from_mesh(RoiId(20), meta, bar);
 
     let ob_frame = PlaneFrame::from_euler_deg(&geom, [165.0, 0.0, 0.0], 25.0, 15.0, 0.0);
@@ -942,8 +942,7 @@ fn sparse_sdf_large_350mm_organ_keeps_fine_detail_and_zero_drift() -> med_core::
 #[test]
 fn sparse_sdf_fine_sub_mm_structure_edit() -> med_core::Result<()> {
     let geom = VolumeGeometry::axis_aligned([32, 32, 32], [-15.5, -15.5, -15.5], [1.0, 1.0, 1.0])?;
-    let mut meta = RoiMetadata::new("MicroStructure", [244, 114, 182, 255], RtRoiType::Oar);
-    meta.detail_mm = Some(0.35);
+    let meta = RoiMetadata::new("MicroStructure", [244, 114, 182, 255], RtRoiType::Oar);
     let mut roi = RoiStructure::new_empty(RoiId(21), meta, RepresentationKind::Mesh, &geom)?;
 
     let frame_ax = PlaneFrame::from_orthogonal(&geom, SlicePlane::Axial, 16);
@@ -998,8 +997,7 @@ fn continuous_sdf_margin_expand_and_erode_mesh() -> med_core::Result<()> {
     seed.paint_sphere_lps([0.0, 0.0, 0.0], 16.0, true);
     let mesh_seed = voxel_to_mesh(&seed)?;
 
-    let mut meta = RoiMetadata::new("MeshSphere", [245, 76, 76, 255], RtRoiType::Gtv);
-    meta.detail_mm = Some(0.75);
+    let meta = RoiMetadata::new("MeshSphere", [245, 76, 76, 255], RtRoiType::Gtv);
     let mut roi = RoiStructure::from_mesh(RoiId(22), meta, mesh_seed);
 
     roi.apply_margin_mm(&geom, 5.0)?;
@@ -1121,5 +1119,276 @@ fn adaptive_deform_3d_subdivides_stretched_region_watertight() -> med_core::Resu
         "expected adaptive deform_3d to subdivide stretched triangles ({pre_tris} -> {post_tris})"
     );
     assert_strict_manifold(&mesh, "adaptive_deform_3d");
+    Ok(())
+}
+
+#[test]
+fn dual_contouring_svd_sharp_boolean_and_smooth_sphere_no_spikes() -> med_core::Result<()> {
+    let geom = sphere_geom()?;
+    let box_a = make_box_mesh([-16.0, -16.0, -16.0], [16.0, 16.0, 16.0], [6, 6, 6]);
+    let box_b = make_box_mesh([2.0, 2.0, 2.0], [22.0, 22.0, 22.0], [5, 5, 5]);
+
+    let mut set = RoiSet::new();
+    let meta_a = RoiMetadata::new("BoxA", [245, 76, 76, 255], RtRoiType::Gtv);
+    let meta_b = RoiMetadata::new("BoxB", [56, 189, 248, 255], RtRoiType::Oar);
+    let id_a = set.add_mesh(meta_a, box_a);
+    let id_b = set.add_mesh(meta_b, box_b);
+
+    set.boolean_op(&geom, id_a, id_b, BooleanOp::Subtract)?;
+    let roi_sub = set.get_mut_or_err(id_a)?;
+    let sub_mesh = roi_sub.ensure_mesh(&geom)?.clone();
+    assert_closed_surface(&sub_mesh, "dual_contouring_box_subtract");
+
+    let snap = roi_sub.ensure_sdf_debug_snapshot(&geom)?;
+    assert!(
+        snap.qef_sharp_verts > 0,
+        "expected QEF sharp vertices on subtracted box corner, got 0"
+    );
+    assert!(
+        snap.boxes
+            .iter()
+            .any(|b| b.kind == SdfDebugBoxKind::NarrowBandL2),
+        "expected NarrowBandL2 boxes on sharp boolean cut"
+    );
+
+    let fine_geom =
+        VolumeGeometry::axis_aligned([64, 64, 64], [-47.25, -47.25, -47.25], [1.5, 1.5, 1.5])?;
+    let sphere_mask = make_sphere_mask(&fine_geom, 20.0)?;
+    let sphere_mesh = voxel_to_mesh(&sphere_mask)?;
+    let grid = SparseSdfGrid::from_mesh(&sphere_mesh);
+    let dc_sphere = grid.extract_mesh();
+    assert_closed_surface(&dc_sphere, "dual_contouring_smooth_sphere");
+    for p in &dc_sphere.positions {
+        let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        assert!(
+            (18.5..=21.5).contains(&r),
+            "unexpected radial spike on smooth sphere Dual Contouring vertex: r={r:.3} mm"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn bvh_culled_slice_matches_brute_force_across_planes() -> med_core::Result<()> {
+    let geom = sphere_geom()?;
+    let mask = make_sphere_mask(&geom, 22.0)?;
+    let mesh = voxel_to_mesh(&mask)?;
+    let bvh = build_mesh_slice_bvh(&mesh);
+
+    let planes = [
+        PlaneFrame::from_orthogonal(&geom, SlicePlane::Axial, 32),
+        PlaneFrame::from_orthogonal(&geom, SlicePlane::Coronal, 32),
+        PlaneFrame::from_orthogonal(&geom, SlicePlane::Sagittal, 32),
+        PlaneFrame::from_euler_deg(&geom, [0.0, 0.0, 0.0], 32.0, -21.0, 15.0),
+    ];
+
+    for (idx, frame) in planes.iter().enumerate() {
+        let brute = slice_mesh_on_plane_frame(&mesh, frame);
+        let fast = slice_mesh_on_plane_frame_with_bvh(&mesh, &bvh, frame);
+        assert_eq!(
+            brute.len(),
+            fast.len(),
+            "plane {idx}: loop count mismatch ({} vs {})",
+            brute.len(),
+            fast.len()
+        );
+        let brute_verts: usize = brute.iter().map(Vec::len).sum();
+        let fast_verts: usize = fast.iter().map(Vec::len).sum();
+        assert_eq!(
+            brute_verts, fast_verts,
+            "plane {idx}: vertex count mismatch ({brute_verts} vs {fast_verts})"
+        );
+
+        let bounds = |loops: &[Vec<[f64; 3]>]| -> ([f64; 3], [f64; 3]) {
+            let mut mn = [f64::INFINITY; 3];
+            let mut mx = [f64::NEG_INFINITY; 3];
+            for poly in loops {
+                for p in poly {
+                    for a in 0..3 {
+                        mn[a] = mn[a].min(p[a]);
+                        mx[a] = mx[a].max(p[a]);
+                    }
+                }
+            }
+            (mn, mx)
+        };
+        let (bmn, bmx) = bounds(&brute);
+        let (fmn, fmx) = bounds(&fast);
+        for a in 0..3 {
+            assert!((bmn[a] - fmn[a]).abs() < 1e-4);
+            assert!((bmx[a] - fmx[a]).abs() < 1e-4);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sdf_curvature_smooth_preserves_volume() -> med_core::Result<()> {
+    let geom = sphere_geom()?;
+    let box_mesh = make_box_mesh([-18.0, -14.0, -14.0], [18.0, 14.0, 14.0], [8, 6, 6]);
+    let meta = RoiMetadata::new("SmoothTarget", [74, 222, 128, 255], RtRoiType::Ctv);
+    let mut roi = RoiStructure::from_mesh(RoiId(30), meta, box_mesh);
+    let initial_vol = roi.ensure_mesh(&geom)?.signed_volume_cc();
+
+    roi.apply_curvature_smooth(&geom, 3)?;
+    let smoothed = roi.ensure_mesh(&geom)?;
+    assert_closed_surface(smoothed, "curvature_smoothed_box");
+    let final_vol = smoothed.signed_volume_cc();
+    let rel_drift = (final_vol - initial_vol).abs() / initial_vol;
+    assert!(
+        rel_drift < 0.05,
+        "expected <5% volume drift after curvature smoothing ({initial_vol:.2} -> {final_vol:.2} cc, drift={rel_drift:.4})"
+    );
+    Ok(())
+}
+
+#[test]
+fn sdf_debug_snapshot_reports_tiers_and_dirty_bricks() -> med_core::Result<()> {
+    let geom = sphere_geom()?;
+    let mask = make_sphere_mask(&geom, 18.0)?;
+    let mesh = voxel_to_mesh(&mask)?;
+    let meta = RoiMetadata::new("DebugSnapRoi", [56, 189, 248, 255], RtRoiType::Gtv);
+    let mut roi = RoiStructure::from_mesh(RoiId(31), meta, mesh);
+
+    let ob_frame = PlaneFrame::from_euler_deg(&geom, [18.0, 0.0, 0.0], 25.0, 0.0, 0.0);
+    roi.apply_oblique_brush(
+        &geom,
+        ObliqueBrushStroke {
+            frame: ob_frame,
+            center_lps: [18.0, 0.0, 0.0],
+            prev_lps: None,
+            radius_mm: 5.5,
+            erase: false,
+        },
+    )?;
+
+    let snap = roi.ensure_sdf_debug_snapshot(&geom)?;
+    assert!(!snap.normals.is_empty(), "expected sampled outward normals");
+    assert!(
+        snap.boxes
+            .iter()
+            .any(|b| b.kind == SdfDebugBoxKind::MacroTile),
+        "expected MacroTile boxes in debug snapshot"
+    );
+    assert!(
+        snap.boxes
+            .iter()
+            .any(|b| b.kind == SdfDebugBoxKind::DirtyRecent),
+        "expected DirtyRecent boxes after brush stroke"
+    );
+    assert!(
+        snap.boxes.iter().any(|b| matches!(
+            b.kind,
+            SdfDebugBoxKind::NarrowBandL0
+                | SdfDebugBoxKind::NarrowBandL1
+                | SdfDebugBoxKind::NarrowBandL2
+        )),
+        "expected NarrowBand brick tiers in debug snapshot"
+    );
+    Ok(())
+}
+
+#[test]
+fn adaptive_octree_mixed_levels_2_to_1_balanced_and_watertight() -> med_core::Result<()> {
+    let geom = sphere_geom()?;
+    let bar = make_box_mesh([-175.0, -24.0, -24.0], [175.0, 24.0, 24.0], [36, 6, 6]);
+    let meta = RoiMetadata::new("AdaptiveBar350mm", [56, 189, 248, 255], RtRoiType::External);
+    let mut roi = RoiStructure::from_mesh(RoiId(32), meta, bar);
+
+    let ob_frame = PlaneFrame::from_euler_deg(&geom, [160.0, 0.0, 0.0], 25.0, 15.0, 0.0);
+    roi.apply_oblique_brush(
+        &geom,
+        ObliqueBrushStroke {
+            frame: ob_frame,
+            center_lps: [160.0, 0.0, 0.0],
+            prev_lps: None,
+            radius_mm: 4.0,
+            erase: false,
+        },
+    )?;
+    assert_closed_surface(roi.ensure_mesh(&geom)?, "adaptive_octree_warm_cache");
+
+    let seed_pos = roi
+        .ensure_mesh(&geom)?
+        .positions
+        .iter()
+        .copied()
+        .filter(|p| p[0] < -100.0)
+        .collect::<Vec<_>>();
+
+    roi.apply_oblique_brush(
+        &geom,
+        ObliqueBrushStroke {
+            frame: ob_frame,
+            center_lps: [164.0, 4.0, 0.0],
+            prev_lps: Some([160.0, 0.0, 0.0]),
+            radius_mm: 4.0,
+            erase: false,
+        },
+    )?;
+
+    let edited = roi.ensure_mesh(&geom)?;
+    assert_closed_surface(edited, "adaptive_octree_mixed_levels");
+
+    let left_after: Vec<[f32; 3]> = edited
+        .positions
+        .iter()
+        .copied()
+        .filter(|p| p[0] < -100.0)
+        .collect();
+    assert_eq!(
+        seed_pos.len(),
+        left_after.len(),
+        "untouched left end changed vertex count across octree brush edit"
+    );
+    let max_drift = seed_pos
+        .iter()
+        .zip(left_after.iter())
+        .map(|(a, b)| {
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        })
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_drift < 1e-4,
+        "expected 0mm drift on untouched end, got {max_drift:.6}mm"
+    );
+
+    let snap = roi.ensure_sdf_debug_snapshot(&geom)?;
+    assert!(
+        snap.l0_bricks > 0 && snap.l1_bricks > 0 && snap.l2_bricks > 0,
+        "expected L0={}, L1={}, L2={} all > 0 in mixed adaptive octree",
+        snap.l0_bricks,
+        snap.l1_bricks,
+        snap.l2_bricks
+    );
+
+    let l0_boxes: Vec<_> = snap
+        .boxes
+        .iter()
+        .filter(|b| {
+            let ext = b.max_lps[0] - b.min_lps[0];
+            b.kind != SdfDebugBoxKind::MacroTile && (ext - 12.8).abs() < 0.1
+        })
+        .collect();
+    let l2_boxes: Vec<_> = snap
+        .boxes
+        .iter()
+        .filter(|b| {
+            let ext = b.max_lps[0] - b.min_lps[0];
+            b.kind != SdfDebugBoxKind::MacroTile && (ext - 3.2).abs() < 0.1
+        })
+        .collect();
+    for b0 in &l0_boxes {
+        for b2 in &l2_boxes {
+            let touching = (0..3).all(|a| {
+                b0.min_lps[a] <= b2.max_lps[a] + 0.05 && b0.max_lps[a] + 0.05 >= b2.min_lps[a]
+            });
+            assert!(
+                !touching,
+                "2:1 octree balance violation: L0 box {:?}..{:?} touches L2 box {:?}..{:?}",
+                b0.min_lps, b0.max_lps, b2.min_lps, b2.max_lps
+            );
+        }
+    }
     Ok(())
 }

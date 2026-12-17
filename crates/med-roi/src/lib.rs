@@ -15,10 +15,12 @@ pub use contour::{
     ContourBrushStroke, ContourPlaneBasis, ContourPolygon, ContourSet, ObliqueBrushStroke,
 };
 pub use convert::{
-    ObliqueSlabCsgInput, SdfGridCache, SlabShape2D, SparseBrickCounts, SparseSdfGrid,
+    MeshSliceBvh, ObliqueSlabCsgInput, SdfDebugBox, SdfDebugBoxKind, SdfDebugNormalSample,
+    SdfDebugSnapshot, SdfGridCache, SlabShape2D, SparseBrickCounts, SparseSdfGrid,
     apply_oblique_slab_csg, apply_oblique_slab_csg_cached, apply_oblique_slab_csg_from_contour,
-    apply_sdf_boolean_op, apply_sdf_margin_mm, contour_to_mesh, contour_to_voxel, extract_loops_2d,
-    mesh_to_contour, mesh_to_voxel, slice_mesh_on_plane, slice_mesh_on_plane_frame,
+    apply_sdf_boolean_op, apply_sdf_curvature_smooth, apply_sdf_margin_mm, build_mesh_slice_bvh,
+    contour_to_mesh, contour_to_voxel, extract_loops_2d, mesh_to_contour, mesh_to_voxel,
+    slice_mesh_on_plane, slice_mesh_on_plane_frame, slice_mesh_on_plane_frame_with_bvh,
     voxel_to_contour, voxel_to_mesh,
 };
 pub use mesh::TriangleMesh;

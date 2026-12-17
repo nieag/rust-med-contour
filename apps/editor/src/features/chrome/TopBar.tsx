@@ -134,6 +134,17 @@ export function TopBar({
           >
             Crosshair
           </button>
+          <button
+            className={`btn ${vs.show_sdf_debug ? "btn-active" : ""}`}
+            onClick={() =>
+              onCommand({
+                type: "set_sdf_debug",
+                enabled: !vs.show_sdf_debug,
+              })
+            }
+          >
+            SDF Debug
+          </button>
         </div>
       )}
 

@@ -1130,6 +1130,146 @@ pub fn run_visual_qa(out_dir: &Path) -> Result<QaReport> {
         });
     }
 
+    {
+        let mut dbg_session = WorkspaceSession::from_phantom(PhantomKind::Pelvis)?;
+        let geom = dbg_session.volume.geometry.clone();
+        let prostate_id = dbg_session.rois.rois[0].id;
+        let rectum_id = dbg_session.rois.rois[2].id;
+        dbg_session.rois.rois[1].metadata.visible = false;
+        dbg_session.rois.rois[3].metadata.visible = false;
+
+        dbg_session.dispatch(EditCommand::BooleanRoi {
+            target_roi: prostate_id,
+            other_roi: rectum_id,
+            op: BooleanOp::Subtract,
+        })?;
+        dbg_session.rois.rois[2].metadata.visible = false;
+
+        dbg_session.dispatch(EditCommand::SetObliquePlane {
+            enabled: true,
+            tilt_x_deg: 28.0,
+            tilt_y_deg: -14.0,
+            spin_z_deg: 0.0,
+            offset_mm: 0.0,
+        })?;
+        let ob_frame = dbg_session.view_state.active_oblique_frame(&geom);
+        dbg_session.dispatch(EditCommand::ObliqueContourBrush {
+            roi_id: prostate_id,
+            frame: ob_frame,
+            center_lps: [10.0, 2.0, -8.0],
+            prev_lps: Some([2.0, 2.0, -8.0]),
+            radius_mm: 5.5,
+            erase: false,
+        })?;
+        dbg_session.dispatch(EditCommand::SetCamera3D {
+            yaw: 0.65,
+            pitch: 0.35,
+            distance: 165.0,
+        })?;
+        dbg_session.dispatch(EditCommand::SetSdfDebug { enabled: true })?;
+
+        let snap = dbg_session
+            .rois
+            .get_mut_or_err(prostate_id)?
+            .ensure_sdf_debug_snapshot(&geom)?;
+        let dirty_count = snap
+            .boxes
+            .iter()
+            .filter(|b| b.kind == med_roi::SdfDebugBoxKind::DirtyRecent)
+            .count();
+
+        let mut quad_dbg = renderer.render_to_rgba(
+            1024,
+            1024,
+            ViewportTarget::Quad,
+            &dbg_session.volume,
+            &mut dbg_session.rois,
+            &dbg_session.view_state,
+        )?;
+        let mut canvas_dbg = RgbaCanvas {
+            pixels: &mut quad_dbg,
+            width: 1024,
+            height: 1024,
+        };
+        stamp_badge(
+            &mut canvas_dbg,
+            16,
+            14,
+            "AXIAL / OBLIQUE + 2D BRICKS",
+            BadgeStyle {
+                fg: [56, 189, 248, 255],
+                bg: dark,
+                scale: 2,
+            },
+        );
+        stamp_badge(
+            &mut canvas_dbg,
+            528,
+            14,
+            "CORONAL + 2D BRICKS",
+            BadgeStyle {
+                fg: [166, 140, 250, 255],
+                bg: dark,
+                scale: 2,
+            },
+        );
+        stamp_badge(
+            &mut canvas_dbg,
+            16,
+            526,
+            "SAGITTAL + 2D BRICKS",
+            BadgeStyle {
+                fg: [250, 191, 36, 255],
+                bg: dark,
+                scale: 2,
+            },
+        );
+        stamp_badge(
+            &mut canvas_dbg,
+            528,
+            526,
+            "3D SDF DEBUG + DUAL CONTOURING",
+            BadgeStyle {
+                fg: [255, 107, 46, 255],
+                bg: dark,
+                scale: 2,
+            },
+        );
+        let mut non_bg_3d = 0usize;
+        for y in 512..1024_usize {
+            for x in 512..1024_usize {
+                let idx = (y * 1024 + x) * 4;
+                if quad_dbg[idx] > 30 || quad_dbg[idx + 1] > 30 || quad_dbg[idx + 2] > 30 {
+                    non_bg_3d += 1;
+                }
+            }
+        }
+        let png = encode_rgba_png(1024, 1024, &quad_dbg)?;
+        std::fs::write(out_dir.join("07_sdf_debug_3d_dual_contouring.png"), &png)
+            .map_err(|e| MedError::Io(e.to_string()))?;
+        artifacts.push("07_sdf_debug_3d_dual_contouring.png".to_string());
+
+        let passed = !snap.boxes.is_empty()
+            && !snap.normals.is_empty()
+            && snap.l2_bricks > 0
+            && dirty_count > 0
+            && non_bg_3d > 2_000;
+        checks.push(QaCheck {
+            name: "sdf_debug_3d_dual_contouring".into(),
+            passed,
+            detail: format!(
+                "boxes={} L0={} L1={} L2={} normals={} dirty={} px3d={}",
+                snap.boxes.len(),
+                snap.l0_bricks,
+                snap.l1_bricks,
+                snap.l2_bricks,
+                snap.normals.len(),
+                dirty_count,
+                non_bg_3d
+            ),
+        });
+    }
+
     let all_passed = checks.iter().all(|c| c.passed);
     let report = QaReport {
         gpu_adapter: renderer.ctx.adapter_name.clone(),

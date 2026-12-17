@@ -70,8 +70,6 @@ pub struct RoiMetadata {
     pub rt_type: RtRoiType,
     pub visible: bool,
     pub opacity: f32,
-    #[serde(default)]
-    pub detail_mm: Option<f64>,
 }
 
 impl RoiMetadata {
@@ -82,13 +80,7 @@ impl RoiMetadata {
             rt_type,
             visible: true,
             opacity: 0.40,
-            detail_mm: None,
         }
-    }
-
-    /// Returns the clamped per-ROI sparse SDF voxel spacing in mm (default 0.75 mm).
-    pub fn effective_detail_mm(&self) -> f64 {
-        self.detail_mm.unwrap_or(0.75).clamp(0.25, 3.0)
     }
 }
 

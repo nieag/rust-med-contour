@@ -602,8 +602,7 @@ pub fn run_perf_suite(out_dir: &Path) -> Result<PerfReport> {
     {
         let mut session = WorkspaceSession::from_phantom(PhantomKind::Pelvis)?;
         let big_mesh = build_perf_box_mesh([-175.0, -24.0, -24.0], [175.0, 24.0, 24.0], [36, 6, 6]);
-        let mut meta = RoiMetadata::new("Sparse350mm", [56, 189, 248, 255], RtRoiType::External);
-        meta.detail_mm = Some(0.75);
+        let meta = RoiMetadata::new("Sparse350mm", [56, 189, 248, 255], RtRoiType::External);
         let big_id = session.rois.add_mesh(meta, big_mesh);
 
         let left_stats = |s: &mut WorkspaceSession| -> Result<(usize, [f64; 3])> {
@@ -690,6 +689,28 @@ pub fn run_perf_suite(out_dir: &Path) -> Result<PerfReport> {
                 stats.sdf_active_bricks, max_sparse_bricks, stats.sdf_solid_bricks
             ),
         });
+
+        let geom = session.volume.geometry.clone();
+        {
+            let big_roi = session.rois.get_mut_or_err(big_id)?;
+            let _ = big_roi.slice_mesh_on_plane_cached(&geom, SlicePlane::Axial, 30)?;
+        }
+        let mut bvh_times = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            let big_roi = session.rois.get_mut_or_err(big_id)?;
+            let _ = big_roi.slice_mesh_on_plane_cached(&geom, SlicePlane::Axial, 30)?;
+            let _ = big_roi.slice_mesh_on_plane_cached(&geom, SlicePlane::Coronal, 62)?;
+            let _ = big_roi.slice_mesh_on_plane_frame_cached(&geom, &ob_frame)?;
+            bvh_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        benchmarks.push(summarize_samples(
+            "bvh_culled_slice_large_350mm_3_planes",
+            bvh_times,
+            2.5,
+            5.0,
+            timing_enforced,
+        ));
     }
 
     let all_passed = benchmarks.iter().all(|b| b.passed) && invariants.iter().all(|i| i.passed);

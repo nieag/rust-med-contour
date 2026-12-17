@@ -45,6 +45,8 @@ pub struct ViewState {
     pub oblique_spin_z_deg: f64,
     #[serde(default)]
     pub oblique_offset_mm: f64,
+    #[serde(default)]
+    pub show_sdf_debug: bool,
 }
 
 impl ViewState {
@@ -63,6 +65,7 @@ impl ViewState {
             oblique_tilt_y_deg: 0.0,
             oblique_spin_z_deg: 0.0,
             oblique_offset_mm: 0.0,
+            show_sdf_debug: false,
         }
     }
 
