@@ -205,6 +205,14 @@ export type EditCommand =
       frame: PlaneFrame;
       points_lps: [number, number, number][];
     }
+  | {
+      type: "apply_spline";
+      roi_id: number;
+      frame: PlaneFrame | null;
+      plane: SlicePlane;
+      slice_index: number;
+      control_points_lps: [number, number, number][];
+    }
   | { type: "undo" }
   | { type: "redo" };
 
@@ -212,7 +220,7 @@ export type ToolMode =
   | "crosshair"
   | "brush"
   | "eraser"
-  | "contour_draw"
+  | "spline"
   | "deform"
   | "sculpt_push"
   | "sculpt_pull";

@@ -39,7 +39,7 @@
     "contour_editing": {
       "summary": "Contour-native 2D brush & eraser (i_overlay boolean union/difference) across axial and arbitrary oblique stacks, closed-planar LPS polygon drawing, smooth nudging, and automatic mesh-bridge promotion on plane re-alignment.",
       "crates": ["med-roi", "med-app"],
-      "commands": ["contour_brush_2d", "oblique_contour_brush", "add_contour_polygon", "oblique_add_polygon", "nudge_contour", "interpolate_contours"],
+      "commands": ["contour_brush_2d", "oblique_contour_brush", "add_contour_polygon", "oblique_add_polygon", "apply_spline", "nudge_contour", "interpolate_contours"],
       "mcp_tools": ["contour_brush", "oblique_contour_brush", "add_contour_polygon", "interpolate_contours"],
       "ui_files": [
         "apps/editor/src/features/viewport/QuadViewport.tsx",

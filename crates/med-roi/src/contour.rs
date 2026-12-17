@@ -275,6 +275,48 @@ impl ContourSet {
         true
     }
 
+    /// Applies a closed polygon in `frame`'s local `(u, v)` coordinates as a boolean union
+    /// (`erase = false`) or difference (`erase = true`) if `self` is parallel to `frame`.
+    pub fn apply_polygon_boolean_on_plane_frame(
+        &mut self,
+        geom: &VolumeGeometry,
+        frame: &PlaneFrame,
+        poly_uv: &[[f64; 2]],
+        erase: bool,
+    ) -> bool {
+        if poly_uv.len() < 3 {
+            return true;
+        }
+        if self.slices.is_empty() {
+            if erase {
+                return true;
+            }
+            self.basis = if frame.is_axis_aligned_axial() {
+                None
+            } else {
+                Some(ContourPlaneBasis::from_frame(frame))
+            };
+        }
+        let basis = self.effective_basis(geom);
+        if !basis.is_parallel_to(frame) {
+            return false;
+        }
+        let slice_k = basis.slice_index_for(frame.origin_lps);
+        let clip_uv: Vec<[f64; 2]> = poly_uv
+            .iter()
+            .map(|&[u, v]| {
+                let lps = [
+                    frame.origin_lps[0] + frame.u_axis[0] * u + frame.v_axis[0] * v,
+                    frame.origin_lps[1] + frame.u_axis[1] * u + frame.v_axis[1] * v,
+                    frame.origin_lps[2] + frame.u_axis[2] * u + frame.v_axis[2] * v,
+                ];
+                basis.lps_to_uv(lps)
+            })
+            .collect();
+        self.apply_boolean_on_slice_basis(&basis, slice_k, &clip_uv, erase);
+        true
+    }
+
     /// Hole-aware contour volume in cubic centimeters (`sum(slice_area_mm2) * slice_step_mm / 1000`).
     pub fn volume_cc(&self, geom: &VolumeGeometry) -> f64 {
         let basis = self.effective_basis(geom);

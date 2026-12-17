@@ -14,6 +14,7 @@ pub use sparse_sdf::{
     SlabShape2D, SparseBrickCounts, SparseSdfGrid, SparseSdfGrid as SdfGridCache,
     apply_oblique_slab_csg, apply_oblique_slab_csg_cached, apply_oblique_slab_csg_from_contour,
     apply_sdf_boolean_op, apply_sdf_curvature_smooth, apply_sdf_margin_mm,
+    apply_sdf_sphere_nudge_3d,
 };
 pub use voxel_mesh::voxel_to_mesh;
 

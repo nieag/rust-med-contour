@@ -67,24 +67,26 @@ export function TopBar({
       <div className="sep" />
 
       <span style={{ color: "var(--muted)", fontSize: 11 }}>W/L:</span>
-      <button
-        className="btn"
-        onClick={() => onCommand({ type: "set_window_level", center: 40, width: 400 })}
-      >
-        Soft Tissue
-      </button>
-      <button
-        className="btn"
-        onClick={() => onCommand({ type: "set_window_level", center: -600, width: 1500 })}
-      >
-        Lung
-      </button>
-      <button
-        className="btn"
-        onClick={() => onCommand({ type: "set_window_level", center: 400, width: 1800 })}
-      >
-        Bone
-      </button>
+      <div className={styles.topbarGroup}>
+        <button
+          className="btn"
+          onClick={() => onCommand({ type: "set_window_level", center: 40, width: 400 })}
+        >
+          Soft
+        </button>
+        <button
+          className="btn"
+          onClick={() => onCommand({ type: "set_window_level", center: -600, width: 1500 })}
+        >
+          Lung
+        </button>
+        <button
+          className="btn"
+          onClick={() => onCommand({ type: "set_window_level", center: 400, width: 1800 })}
+        >
+          Bone
+        </button>
+      </div>
       {wl && (
         <span style={{ color: "var(--muted)", fontSize: 11 }}>
           ({Math.round(wl.center)} / {Math.round(wl.width)})
@@ -94,7 +96,7 @@ export function TopBar({
       <div className="sep" />
 
       {vs && (
-        <div className="btn-row">
+        <div className={styles.topbarGroup}>
           <button
             className={`btn ${vs.show_voxel_fill ? "btn-active" : ""}`}
             onClick={() =>

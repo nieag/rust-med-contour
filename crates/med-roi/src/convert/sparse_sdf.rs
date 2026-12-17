@@ -372,6 +372,13 @@ impl<'a> OctreeAccessor<'a> {
     }
 }
 
+type GridBox = ([i32; 3], [i32; 3]);
+
+struct DirtyEditRegion {
+    bounds: GridBox,
+    boxes: Vec<GridBox>,
+}
+
 #[derive(Clone, Copy)]
 struct SlabBoundsUv {
     cu_min: f64,
@@ -571,7 +578,7 @@ impl SparseSdfGrid {
             }
         }
 
-        let _ = grid.ensure_halo_and_balance(None);
+        let _ = grid.ensure_halo_and_balance(None, None);
         grid.enforce_all_seams();
         if build_surface {
             grid.rebuild_all_surface_bricks();
@@ -914,7 +921,10 @@ impl SparseSdfGrid {
         }
     }
 
-    fn enforce_balance_2_to_1_trilinear(&mut self) -> Option<([i32; 3], [i32; 3])> {
+    fn enforce_balance_2_to_1_trilinear(
+        &mut self,
+        mut out_boxes: Option<&mut Vec<GridBox>>,
+    ) -> Option<GridBox> {
         let mut to_split: Vec<[i32; 3]> = Vec::new();
         for &b2 in self.bricks[2].keys() {
             let x0 = (b2[0] * 8 - 1) >> 5;
@@ -940,9 +950,14 @@ impl SparseSdfGrid {
         let mut gmin = [i32::MAX; 3];
         let mut gmax = [i32::MIN; 3];
         for c0 in to_split {
+            let b0 = [c0[0] * 32, c0[1] * 32, c0[2] * 32];
+            let b1 = [b0[0] + 31, b0[1] + 31, b0[2] + 31];
             for a in 0..3 {
-                gmin[a] = gmin[a].min(c0[a] * 32);
-                gmax[a] = gmax[a].max(c0[a] * 32 + 31);
+                gmin[a] = gmin[a].min(b0[a]);
+                gmax[a] = gmax[a].max(b1[a]);
+            }
+            if let Some(boxes) = out_boxes.as_deref_mut() {
+                boxes.push((b0, b1));
             }
             self.split_brick_trilinear(0, c0);
         }
@@ -951,27 +966,28 @@ impl SparseSdfGrid {
 
     fn ensure_halo_and_balance(
         &mut self,
-        bounds_opt: Option<([i32; 3], [i32; 3])>,
-    ) -> Option<([i32; 3], [i32; 3])> {
+        bounds_opt: Option<GridBox>,
+        mut out_boxes: Option<&mut Vec<GridBox>>,
+    ) -> Option<GridBox> {
         let mut cur_bounds = bounds_opt;
         let mut acc_min = [i32::MAX; 3];
         let mut acc_max = [i32::MIN; 3];
         let mut any = false;
-        let union = |min_a: &mut [i32; 3], max_a: &mut [i32; 3], b: ([i32; 3], [i32; 3])| {
+        let union = |min_a: &mut [i32; 3], max_a: &mut [i32; 3], b: GridBox| {
             for a in 0..3 {
                 min_a[a] = min_a[a].min(b.0[a]);
                 max_a[a] = max_a[a].max(b.1[a]);
             }
         };
         for _ in 0..3 {
-            if let Some(hb) = self.ensure_surface_halo(cur_bounds) {
+            if let Some(hb) = self.ensure_surface_halo(cur_bounds, out_boxes.as_deref_mut()) {
                 any = true;
                 union(&mut acc_min, &mut acc_max, hb);
                 if let Some(ref mut cb) = cur_bounds {
                     union(&mut cb.0, &mut cb.1, hb);
                 }
             }
-            if let Some(bb) = self.enforce_balance_2_to_1_trilinear() {
+            if let Some(bb) = self.enforce_balance_2_to_1_trilinear(out_boxes.as_deref_mut()) {
                 any = true;
                 union(&mut acc_min, &mut acc_max, bb);
                 if let Some(ref mut cb) = cur_bounds {
@@ -986,8 +1002,9 @@ impl SparseSdfGrid {
 
     fn ensure_surface_halo(
         &mut self,
-        bounds_opt: Option<([i32; 3], [i32; 3])>,
-    ) -> Option<([i32; 3], [i32; 3])> {
+        bounds_opt: Option<GridBox>,
+        mut out_boxes: Option<&mut Vec<GridBox>>,
+    ) -> Option<GridBox> {
         let mut probes: Vec<(u8, [i32; 3])> = Vec::new();
         for level in 0..NUM_LEVELS as u8 {
             let s = level_cell_units(level);
@@ -1142,9 +1159,14 @@ impl SparseSdfGrid {
                     self.bricks[hl as usize]
                         .insert(hc, BrickData::NarrowBand(Box::new([halo_val; BRICK_VOXELS])));
                     let bs = level_brick_units(hl);
+                    let b0 = [hc[0] * bs, hc[1] * bs, hc[2] * bs];
+                    let b1 = [b0[0] + bs - 1, b0[1] + bs - 1, b0[2] + bs - 1];
                     for a in 0..3 {
-                        hmin[a] = hmin[a].min(hc[a] * bs);
-                        hmax[a] = hmax[a].max(hc[a] * bs + bs - 1);
+                        hmin[a] = hmin[a].min(b0[a]);
+                        hmax[a] = hmax[a].max(b1[a]);
+                    }
+                    if let Some(boxes) = out_boxes.as_deref_mut() {
+                        boxes.push((b0, b1));
                     }
                     added = true;
                     break;
@@ -1161,10 +1183,14 @@ impl SparseSdfGrid {
                 fine_keys.push(OctreeKey::new(level, coord));
             }
         }
-        let _ = self.enforce_seam_consistency(&fine_keys);
+        let _ = self.enforce_seam_consistency(&fine_keys, None);
     }
 
-    fn enforce_seam_consistency(&mut self, fine_keys: &[OctreeKey]) -> Option<([i32; 3], [i32; 3])> {
+    fn enforce_seam_consistency(
+        &mut self,
+        fine_keys: &[OctreeKey],
+        mut out_boxes: Option<&mut Vec<GridBox>>,
+    ) -> Option<GridBox> {
         let mut smin = [i32::MAX; 3];
         let mut smax = [i32::MIN; 3];
         let mut any_changed = false;
@@ -1321,9 +1347,13 @@ impl SparseSdfGrid {
             }
             if brick_changed {
                 any_changed = true;
+                let b1 = [g0[0] + bs - 1, g0[1] + bs - 1, g0[2] + bs - 1];
                 for a in 0..3 {
                     smin[a] = smin[a].min(g0[a]);
-                    smax[a] = smax[a].max(g0[a] + bs - 1);
+                    smax[a] = smax[a].max(b1[a]);
+                }
+                if let Some(boxes) = out_boxes.as_deref_mut() {
+                    boxes.push((g0, b1));
                 }
             }
         }
@@ -1343,28 +1373,104 @@ impl SparseSdfGrid {
         let mut has_neg = false;
         let mut has_pos = false;
 
+        match self.bricks[key.level as usize].get(&key.coord) {
+            Some(BrickData::SolidInside) => {
+                let neg_lim = -self.band_limit;
+                for lz in 0..BRICK_DIM {
+                    let t_zoff = lz * 81;
+                    for ly in 0..BRICK_DIM {
+                        let dst = t_zoff + ly * TILE_DIM;
+                        tile[dst..dst + BRICK_DIM].fill(neg_lim);
+                    }
+                }
+                has_neg = true;
+            }
+            Some(BrickData::NarrowBand(arr)) => {
+                for lz in 0..BRICK_DIM {
+                    let s_zoff = lz * 64;
+                    let t_zoff = lz * 81;
+                    for ly in 0..BRICK_DIM {
+                        let src = s_zoff + ly * BRICK_DIM;
+                        let dst = t_zoff + ly * TILE_DIM;
+                        for lx in 0..BRICK_DIM {
+                            let v = arr[src + lx];
+                            if v < 0.0 {
+                                has_neg = true;
+                            } else {
+                                has_pos = true;
+                            }
+                            tile[dst + lx] = v;
+                        }
+                    }
+                }
+            }
+            None => {
+                let pos_lim = self.band_limit;
+                for lz in 0..BRICK_DIM {
+                    let t_zoff = lz * 81;
+                    for ly in 0..BRICK_DIM {
+                        let dst = t_zoff + ly * TILE_DIM;
+                        tile[dst..dst + BRICK_DIM].fill(pos_lim);
+                    }
+                }
+                has_pos = true;
+            }
+        }
+
+        for tz in 0..TILE_DIM {
+            let gz = g0[2] + (tz as i32) * s;
+            let t_zoff = tz * 81;
+            for ty in 0..TILE_DIM {
+                let gy = g0[1] + (ty as i32) * s;
+                let t_row = t_zoff + ty * TILE_DIM;
+                let tx_start = if tz < BRICK_DIM && ty < BRICK_DIM {
+                    BRICK_DIM
+                } else {
+                    0
+                };
+                for tx in tx_start..TILE_DIM {
+                    let gx = g0[0] + (tx as i32) * s;
+                    let v = accessor.sample_at_fine(gx, gy, gz);
+                    if v < 0.0 {
+                        has_neg = true;
+                    } else {
+                        has_pos = true;
+                    }
+                    tile[t_row + tx] = v;
+                }
+            }
+        }
+
+        if !has_neg || !has_pos {
+            return (has_neg, has_pos);
+        }
+
+        for tz in 0..TILE_DIM {
+            let sz_off = (tz + 1) * STENCIL_DIM * STENCIL_DIM;
+            let tz_off = tz * 81;
+            for ty in 0..TILE_DIM {
+                let src = tz_off + ty * TILE_DIM;
+                let dst = sz_off + (ty + 1) * STENCIL_DIM + 1;
+                stencil[dst..dst + TILE_DIM].copy_from_slice(&tile[src..src + TILE_DIM]);
+            }
+        }
+
         for sz in 0..STENCIL_DIM {
             let gz = g0[2] + (sz as i32 - 1) * s;
             let sz_off = sz * STENCIL_DIM * STENCIL_DIM;
-            let tz = sz.checked_sub(1).filter(|&z| z < TILE_DIM);
+            let on_z_border = sz == 0 || sz == STENCIL_DIM - 1;
             for sy in 0..STENCIL_DIM {
                 let gy = g0[1] + (sy as i32 - 1) * s;
                 let s_row = sz_off + sy * STENCIL_DIM;
-                let ty = sy.checked_sub(1).filter(|&y| y < TILE_DIM);
-                for sx in 0..STENCIL_DIM {
-                    let gx = g0[0] + (sx as i32 - 1) * s;
-                    let v = accessor.sample_at_fine(gx, gy, gz);
-                    stencil[s_row + sx] = v;
-                    if let (Some(lz), Some(ly), Some(lx)) =
-                        (tz, ty, sx.checked_sub(1).filter(|&x| x < TILE_DIM))
-                    {
-                        if v < 0.0 {
-                            has_neg = true;
-                        } else {
-                            has_pos = true;
-                        }
-                        tile[lz * 81 + ly * TILE_DIM + lx] = v;
+                if on_z_border || sy == 0 || sy == STENCIL_DIM - 1 {
+                    for sx in 0..STENCIL_DIM {
+                        let gx = g0[0] + (sx as i32 - 1) * s;
+                        stencil[s_row + sx] = accessor.sample_at_fine(gx, gy, gz);
                     }
+                } else {
+                    stencil[s_row] = accessor.sample_at_fine(g0[0] - s, gy, gz);
+                    stencil[s_row + STENCIL_DIM - 1] =
+                        accessor.sample_at_fine(g0[0] + (STENCIL_DIM as i32 - 2) * s, gy, gz);
                 }
             }
         }
@@ -1391,13 +1497,31 @@ impl SparseSdfGrid {
         self.prune_empty_halo_bricks(&all_keys);
     }
 
-    fn rebuild_dirty_surface_bricks(&mut self, d_min: [i32; 3], d_max: [i32; 3]) {
+    fn rebuild_dirty_surface_bricks(&mut self, dirty_boxes: &[GridBox]) {
+        if dirty_boxes.is_empty() {
+            return;
+        }
+        let mut d_union_min = [i32::MAX; 3];
+        let mut d_union_max = [i32::MIN; 3];
+        for &(d_min, d_max) in dirty_boxes {
+            for a in 0..3 {
+                d_union_min[a] = d_union_min[a].min(d_min[a]);
+                d_union_max[a] = d_union_max[a].max(d_max[a]);
+            }
+        }
         let mut vert_targets = Vec::new();
         for level in 0..NUM_LEVELS as u8 {
             let bs = level_brick_units(level);
             for &coord in self.bricks[level as usize].keys() {
                 let g0 = [coord[0] * bs, coord[1] * bs, coord[2] * bs];
-                let overlaps = (0..3).all(|a| g0[a] + bs + 4 >= d_min[a] && g0[a] - 4 <= d_max[a]);
+                if !(0..3)
+                    .all(|a| g0[a] + bs + 4 >= d_union_min[a] && g0[a] - 4 <= d_union_max[a])
+                {
+                    continue;
+                }
+                let overlaps = dirty_boxes.iter().any(|&(d_min, d_max)| {
+                    (0..3).all(|a| g0[a] + bs + 4 >= d_min[a] && g0[a] - 4 <= d_max[a])
+                });
                 if overlaps {
                     vert_targets.push(OctreeKey::new(level, coord));
                 }
@@ -1409,15 +1533,24 @@ impl SparseSdfGrid {
 
         let mut tile = [0.0_f32; TILE_VOXELS];
         let mut stencil = [0.0_f32; STENCIL_VOXELS];
-        let mut vmin = [i32::MAX; 3];
-        let mut vmax = [i32::MIN; 3];
+        let mut vboxes: Vec<GridBox> = Vec::with_capacity(vert_targets.len());
+        let mut v_union_min = [i32::MAX; 3];
+        let mut v_union_max = [i32::MIN; 3];
         for &k in &vert_targets {
-            let bs = level_brick_units(k.level);
-            for a in 0..3 {
-                vmin[a] = vmin[a].min(k.coord[a] * bs);
-                vmax[a] = vmax[a].max(k.coord[a] * bs + bs);
+            if self.rebuild_vert_brick(k, &mut tile, &mut stencil) {
+                let bs = level_brick_units(k.level);
+                let vmin = [k.coord[0] * bs, k.coord[1] * bs, k.coord[2] * bs];
+                let vmax = [vmin[0] + bs, vmin[1] + bs, vmin[2] + bs];
+                for a in 0..3 {
+                    v_union_min[a] = v_union_min[a].min(vmin[a]);
+                    v_union_max[a] = v_union_max[a].max(vmax[a]);
+                }
+                vboxes.push((vmin, vmax));
             }
-            self.rebuild_vert_brick(k, &mut tile, &mut stencil);
+        }
+        if vboxes.is_empty() {
+            self.prune_empty_halo_bricks(&vert_targets);
+            return;
         }
 
         let mut quad_targets = Vec::new();
@@ -1425,7 +1558,12 @@ impl SparseSdfGrid {
             let bs = level_brick_units(level);
             for &coord in self.bricks[level as usize].keys() {
                 let g0 = [coord[0] * bs, coord[1] * bs, coord[2] * bs];
-                let overlaps = (0..3).all(|a| g0[a] - 1 < vmax[a] && g0[a] + bs >= vmin[a]);
+                if !(0..3).all(|a| g0[a] - 1 < v_union_max[a] && g0[a] + bs >= v_union_min[a]) {
+                    continue;
+                }
+                let overlaps = vboxes
+                    .iter()
+                    .any(|&(vmin, vmax)| (0..3).all(|a| g0[a] - 1 < vmax[a] && g0[a] + bs >= vmin[a]));
                 if overlaps {
                     quad_targets.push(OctreeKey::new(level, coord));
                 }
@@ -1459,11 +1597,12 @@ impl SparseSdfGrid {
         key: OctreeKey,
         tile: &mut [f32; TILE_VOXELS],
         stencil: &mut [f32; STENCIL_VOXELS],
-    ) {
+    ) -> bool {
+        let had_verts = self.brick_verts.contains_key(&key);
         let (has_neg, has_pos) = self.fill_tile_and_stencil(key, tile, stencil);
         if !has_neg || !has_pos {
             self.brick_verts.remove(&key);
-            return;
+            return had_verts;
         }
 
         let h = level_cell_mm(key.level);
@@ -1627,6 +1766,7 @@ impl SparseSdfGrid {
 
         if positions.is_empty() {
             self.brick_verts.remove(&key);
+            had_verts
         } else {
             self.brick_verts.insert(
                 key,
@@ -1639,6 +1779,7 @@ impl SparseSdfGrid {
                     cell_to_local,
                 },
             );
+            true
         }
     }
 
@@ -2088,35 +2229,322 @@ impl SparseSdfGrid {
         }
     }
 
-    fn apply_slab(&mut self, input: &ObliqueSlabCsgInput<'_>, bounds: SlabBoundsUv) {
-        if let Some((dirty_fg_min, dirty_fg_max)) = self.apply_slab_bricks(input, bounds) {
-            let mut rebuild_min = dirty_fg_min;
-            let mut rebuild_max = dirty_fg_max;
-            let union_bounds = |rmin: &mut [i32; 3], rmax: &mut [i32; 3], opt: Option<([i32; 3], [i32; 3])>| {
-                if let Some((bmin, bmax)) = opt {
-                    for a in 0..3 {
-                        rmin[a] = rmin[a].min(bmin[a]);
-                        rmax[a] = rmax[a].max(bmax[a]);
-                    }
+    /// Samples the signed distance (mm, `< 0` inside) at an arbitrary LPS coordinate.
+    pub fn sample_lps(&self, p_lps: [f64; 3]) -> f32 {
+        let inv_base = 1.0 / BASE_CELL_MM;
+        let gx = (p_lps[0] * inv_base).round() as i32;
+        let gy = (p_lps[1] * inv_base).round() as i32;
+        let gz = (p_lps[2] * inv_base).round() as i32;
+        let mut accessor = OctreeAccessor::new(&self.bricks, self.band_limit);
+        accessor.sample_at_fine(gx, gy, gz)
+    }
+
+    fn finalize_dirty_edit(&mut self, region: DirtyEditRegion) {
+        let mut rebuild_min = region.bounds.0;
+        let mut rebuild_max = region.bounds.1;
+        let mut dirty_boxes = region.boxes;
+        if let Some((hb_min, hb_max)) =
+            self.ensure_halo_and_balance(Some((rebuild_min, rebuild_max)), Some(&mut dirty_boxes))
+        {
+            for a in 0..3 {
+                rebuild_min[a] = rebuild_min[a].min(hb_min[a]);
+                rebuild_max[a] = rebuild_max[a].max(hb_max[a]);
+            }
+        }
+        let mut fine_keys = Vec::new();
+        for level in 1..NUM_LEVELS as u8 {
+            let bs = level_brick_units(level);
+            for &coord in self.bricks[level as usize].keys() {
+                let g0 = [coord[0] * bs, coord[1] * bs, coord[2] * bs];
+                if (0..3)
+                    .all(|a| g0[a] + bs + 16 >= rebuild_min[a] && g0[a] - 16 <= rebuild_max[a])
+                {
+                    fine_keys.push(OctreeKey::new(level, coord));
                 }
-            };
-            let hb_opt = self.ensure_halo_and_balance(Some((rebuild_min, rebuild_max)));
-            union_bounds(&mut rebuild_min, &mut rebuild_max, hb_opt);
-            let mut fine_keys = Vec::new();
-            for level in 1..NUM_LEVELS as u8 {
-                let bs = level_brick_units(level);
-                for &coord in self.bricks[level as usize].keys() {
-                    let g0 = [coord[0] * bs, coord[1] * bs, coord[2] * bs];
-                    if (0..3)
-                        .all(|a| g0[a] + bs + 16 >= rebuild_min[a] && g0[a] - 16 <= rebuild_max[a])
-                    {
-                        fine_keys.push(OctreeKey::new(level, coord));
+            }
+        }
+        let _ = self.enforce_seam_consistency(&fine_keys, Some(&mut dirty_boxes));
+        self.rebuild_dirty_surface_bricks(&dirty_boxes);
+    }
+
+    fn split_coarse_bricks_in_aabb(
+        &mut self,
+        target_level: u8,
+        fg_lo: [i32; 3],
+        fg_hi: [i32; 3],
+        dirty_fg_min: &mut [i32; 3],
+        dirty_fg_max: &mut [i32; 3],
+        dirty_boxes: &mut Vec<([i32; 3], [i32; 3])>,
+    ) -> bool {
+        let mut split_any = false;
+        for coarse_lvl in 0..target_level {
+            let sh = level_shift(coarse_lvl);
+            let bs = level_brick_units(coarse_lvl);
+            let bx0 = (fg_lo[0] - bs) >> sh;
+            let bx1 = (fg_hi[0] + bs) >> sh;
+            let by0 = (fg_lo[1] - bs) >> sh;
+            let by1 = (fg_hi[1] + bs) >> sh;
+            let bz0 = (fg_lo[2] - bs) >> sh;
+            let bz1 = (fg_hi[2] + bs) >> sh;
+            let mut split_coords = Vec::new();
+            for bz in bz0..=bz1 {
+                for by in by0..=by1 {
+                    for bx in bx0..=bx1 {
+                        let c = [bx, by, bz];
+                        if self.bricks[coarse_lvl as usize].contains_key(&c) {
+                            let c0 = [bx * bs, by * bs, bz * bs];
+                            let c1 = [c0[0] + bs - 1, c0[1] + bs - 1, c0[2] + bs - 1];
+                            if (0..3).all(|a| c1[a] >= fg_lo[a] && c0[a] <= fg_hi[a]) {
+                                split_coords.push(c);
+                            }
+                        }
                     }
                 }
             }
-            let seam_opt = self.enforce_seam_consistency(&fine_keys);
-            union_bounds(&mut rebuild_min, &mut rebuild_max, seam_opt);
-            self.rebuild_dirty_surface_bricks(rebuild_min, rebuild_max);
+            for c in split_coords {
+                self.split_brick_trilinear(coarse_lvl, c);
+                split_any = true;
+                let b0 = [c[0] * bs, c[1] * bs, c[2] * bs];
+                let b1 = [b0[0] + bs - 1, b0[1] + bs - 1, b0[2] + bs - 1];
+                dirty_boxes.push((b0, b1));
+                for a in 0..3 {
+                    dirty_fg_min[a] = dirty_fg_min[a].min(b0[a]);
+                    dirty_fg_max[a] = dirty_fg_max[a].max(b1[a]);
+                }
+            }
+        }
+        split_any
+    }
+
+    fn apply_slab(&mut self, input: &ObliqueSlabCsgInput<'_>, bounds: SlabBoundsUv) {
+        if let Some(region) = self.apply_slab_bricks(input, bounds) {
+            self.finalize_dirty_edit(region);
+        }
+    }
+
+    /// Unions (`erase = false`) or subtracts (`erase = true`) a 3D spherical capsule along `(a_lps, b_lps)`.
+    pub fn apply_sphere_capsule_3d(
+        &mut self,
+        a_lps: [f64; 3],
+        b_lps: [f64; 3],
+        radius_mm: f64,
+        erase: bool,
+    ) {
+        if let Some(region) = self.apply_sphere_capsule_bricks(a_lps, b_lps, radius_mm, erase) {
+            self.finalize_dirty_edit(region);
+        }
+    }
+
+    fn apply_sphere_capsule_bricks(
+        &mut self,
+        a_lps: [f64; 3],
+        b_lps: [f64; 3],
+        radius_mm: f64,
+        erase: bool,
+    ) -> Option<DirtyEditRegion> {
+        if radius_mm <= 0.1 {
+            return None;
+        }
+        let target_level: u8 = if radius_mm <= 6.0 {
+            2
+        } else if radius_mm <= 11.5 {
+            1
+        } else {
+            0
+        };
+        let inv_base = 1.0 / BASE_CELL_MM;
+        let pad = 2.5 * level_cell_mm(target_level);
+        let reach = radius_mm + pad;
+        let mut fg_lo = [0_i32; 3];
+        let mut fg_hi = [0_i32; 3];
+        for axis in 0..3 {
+            let mn = a_lps[axis].min(b_lps[axis]) - reach;
+            let mx = a_lps[axis].max(b_lps[axis]) + reach;
+            fg_lo[axis] = (mn * inv_base).floor() as i32;
+            fg_hi[axis] = (mx * inv_base).ceil() as i32;
+        }
+
+        let mut dirty_fg_min = [i32::MAX; 3];
+        let mut dirty_fg_max = [i32::MIN; 3];
+        let mut dirty_boxes = Vec::new();
+        let mut any_changed = self.split_coarse_bricks_in_aabb(
+            target_level,
+            fg_lo,
+            fg_hi,
+            &mut dirty_fg_min,
+            &mut dirty_fg_max,
+            &mut dirty_boxes,
+        );
+        let mut dirty_keys = BTreeSet::new();
+        let a_v = DVec3::from(a_lps);
+        let b_v = DVec3::from(b_lps);
+        let band_limit = self.band_limit;
+        let inner_limit = radius_mm - band_limit as f64;
+
+        for level in target_level..NUM_LEVELS as u8 {
+            let s = level_cell_units(level);
+            let bs = level_brick_units(level);
+            let sh = level_shift(level);
+            let h_lvl = level_cell_mm(level);
+            let bx_lo = fg_lo[0] >> sh;
+            let bx_hi = fg_hi[0] >> sh;
+            let by_lo = fg_lo[1] >> sh;
+            let by_hi = fg_hi[1] >> sh;
+            let bz_lo = fg_lo[2] >> sh;
+            let bz_hi = fg_hi[2] >> sh;
+            let brick_half_diag = 3.5 * h_lvl * 1.732_050_8 + 0.5 * h_lvl;
+
+            for bz in bz_lo..=bz_hi {
+                for by in by_lo..=by_hi {
+                    for bx in bx_lo..=bx_hi {
+                        let coord = [bx, by, bz];
+                        let okey = OctreeKey::new(level, coord);
+                        let existing_state = match self.bricks[level as usize].get(&coord) {
+                            Some(BrickData::SolidInside) => Some(true),
+                            Some(BrickData::NarrowBand(_)) => Some(false),
+                            None => None,
+                        };
+                        match existing_state {
+                            Some(true) if !erase => continue,
+                            Some(_) => {}
+                            None => {
+                                let parent_subdivided = level > target_level && {
+                                    let p = [
+                                        coord[0].div_euclid(2),
+                                        coord[1].div_euclid(2),
+                                        coord[2].div_euclid(2),
+                                    ];
+                                    self.has_finer_descendant(level - 1, p)
+                                };
+                                if erase
+                                    || (level != target_level && !parent_subdivided)
+                                    || self.has_finer_descendant(level, coord)
+                                    || self.has_coarser_ancestor(level, coord)
+                                {
+                                    continue;
+                                }
+                            }
+                        }
+
+                        let brick_center = DVec3::new(
+                            (bx as f64 * 8.0 + 3.5) * h_lvl,
+                            (by as f64 * 8.0 + 3.5) * h_lvl,
+                            (bz as f64 * 8.0 + 3.5) * h_lvl,
+                        );
+                        let dist_c = dist_point_to_segment_3d(brick_center, a_v, b_v);
+                        if dist_c > reach + brick_half_diag {
+                            continue;
+                        }
+                        let g0 = [bx * bs, by * bs, bz * bs];
+                        let b1 = [g0[0] + bs - 1, g0[1] + bs - 1, g0[2] + bs - 1];
+                        if inner_limit > 0.0 && dist_c + brick_half_diag <= inner_limit {
+                            if !erase {
+                                if existing_state != Some(true) {
+                                    self.bricks[level as usize].insert(coord, BrickData::SolidInside);
+                                    self.brick_verts.remove(&okey);
+                                    self.brick_quads.remove(&okey);
+                                    dirty_boxes.push((g0, b1));
+                                    for a in 0..3 {
+                                        dirty_fg_min[a] = dirty_fg_min[a].min(g0[a]);
+                                        dirty_fg_max[a] = dirty_fg_max[a].max(b1[a]);
+                                    }
+                                    any_changed = true;
+                                }
+                                continue;
+                            }
+                            if existing_state.is_some() {
+                                self.bricks[level as usize].remove(&coord);
+                                self.brick_verts.remove(&okey);
+                                self.brick_quads.remove(&okey);
+                                dirty_boxes.push((g0, b1));
+                                for a in 0..3 {
+                                    dirty_fg_min[a] = dirty_fg_min[a].min(g0[a]);
+                                    dirty_fg_max[a] = dirty_fg_max[a].max(b1[a]);
+                                }
+                                any_changed = true;
+                            }
+                            continue;
+                        }
+
+                        let lx0 = ((fg_lo[0] - bx * bs).div_euclid(s)).clamp(0, 7) as usize;
+                        let lx1 = ((fg_hi[0] - bx * bs).div_euclid(s)).clamp(0, 7) as usize;
+                        let ly0 = ((fg_lo[1] - by * bs).div_euclid(s)).clamp(0, 7) as usize;
+                        let ly1 = ((fg_hi[1] - by * bs).div_euclid(s)).clamp(0, 7) as usize;
+                        let lz0 = ((fg_lo[2] - bz * bs).div_euclid(s)).clamp(0, 7) as usize;
+                        let lz1 = ((fg_hi[2] - bz * bs).div_euclid(s)).clamp(0, 7) as usize;
+                        let ctx = SphereCapsuleBrickEval {
+                            s,
+                            g0,
+                            lx_range: [lx0, lx1],
+                            ly_range: [ly0, ly1],
+                            lz_range: [lz0, lz1],
+                            a_v,
+                            b_v,
+                            radius_mm,
+                            reach,
+                            erase,
+                            band_limit,
+                        };
+
+                        if existing_state == Some(false) {
+                            let mut changed = false;
+                            if let Some(BrickData::NarrowBand(arr)) =
+                                self.bricks[level as usize].get_mut(&coord)
+                            {
+                                changed = apply_sphere_to_existing_brick(
+                                    arr,
+                                    &ctx,
+                                    &mut dirty_fg_min,
+                                    &mut dirty_fg_max,
+                                );
+                            }
+                            if changed {
+                                any_changed = true;
+                                dirty_boxes.push((g0, b1));
+                                dirty_keys.insert(okey);
+                                compact_brick(&mut self.bricks[level as usize], coord, band_limit);
+                                if !self.bricks[level as usize].contains_key(&coord) {
+                                    self.brick_verts.remove(&okey);
+                                    self.brick_quads.remove(&okey);
+                                }
+                            }
+                        } else {
+                            let init_val = if existing_state == Some(true) {
+                                -band_limit
+                            } else {
+                                band_limit
+                            };
+                            if let Some(arr) = apply_sphere_to_uniform_brick(
+                                init_val,
+                                &ctx,
+                                &mut dirty_fg_min,
+                                &mut dirty_fg_max,
+                            ) {
+                                any_changed = true;
+                                dirty_boxes.push((g0, b1));
+                                dirty_keys.insert(okey);
+                                self.bricks[level as usize]
+                                    .insert(coord, BrickData::NarrowBand(arr));
+                                compact_brick(&mut self.bricks[level as usize], coord, band_limit);
+                                if !self.bricks[level as usize].contains_key(&coord) {
+                                    self.brick_verts.remove(&okey);
+                                    self.brick_quads.remove(&okey);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if any_changed {
+            self.last_dirty_bricks = dirty_keys;
+            Some(DirtyEditRegion {
+                bounds: (dirty_fg_min, dirty_fg_max),
+                boxes: dirty_boxes,
+            })
+        } else {
+            None
         }
     }
 
@@ -2124,7 +2552,7 @@ impl SparseSdfGrid {
         &mut self,
         input: &ObliqueSlabCsgInput<'_>,
         bounds: SlabBoundsUv,
-    ) -> Option<([i32; 3], [i32; 3])> {
+    ) -> Option<DirtyEditRegion> {
         let target_level: u8 = match input.shape {
             SlabShape2D::Capsule { radius_mm, .. } => {
                 if radius_mm <= 6.5 {
@@ -2165,42 +2593,16 @@ impl SparseSdfGrid {
 
         let mut dirty_fg_min = [i32::MAX; 3];
         let mut dirty_fg_max = [i32::MIN; 3];
+        let mut dirty_boxes = Vec::new();
         let mut dirty_keys = BTreeSet::new();
-        let mut any_changed = false;
-
-        for coarse_lvl in 0..target_level {
-            let sh = level_shift(coarse_lvl);
-            let bs = level_brick_units(coarse_lvl);
-            let bx0 = (fg_lo[0] - bs) >> sh;
-            let bx1 = (fg_hi[0] + bs) >> sh;
-            let by0 = (fg_lo[1] - bs) >> sh;
-            let by1 = (fg_hi[1] + bs) >> sh;
-            let bz0 = (fg_lo[2] - bs) >> sh;
-            let bz1 = (fg_hi[2] + bs) >> sh;
-            let mut split_coords = Vec::new();
-            for bz in bz0..=bz1 {
-                for by in by0..=by1 {
-                    for bx in bx0..=bx1 {
-                        let c = [bx, by, bz];
-                        if self.bricks[coarse_lvl as usize].contains_key(&c) {
-                            let c0 = [bx * bs, by * bs, bz * bs];
-                            let c1 = [c0[0] + bs - 1, c0[1] + bs - 1, c0[2] + bs - 1];
-                            if (0..3).all(|a| c1[a] >= fg_lo[a] && c0[a] <= fg_hi[a]) {
-                                split_coords.push(c);
-                            }
-                        }
-                    }
-                }
-            }
-            for c in split_coords {
-                self.split_brick_trilinear(coarse_lvl, c);
-                any_changed = true;
-                for a in 0..3 {
-                    dirty_fg_min[a] = dirty_fg_min[a].min(c[a] * bs);
-                    dirty_fg_max[a] = dirty_fg_max[a].max(c[a] * bs + bs - 1);
-                }
-            }
-        }
+        let mut any_changed = self.split_coarse_bricks_in_aabb(
+            target_level,
+            fg_lo,
+            fg_hi,
+            &mut dirty_fg_min,
+            &mut dirty_fg_max,
+            &mut dirty_boxes,
+        );
 
         let poly_segs = match input.shape {
             SlabShape2D::Polygon(pts) => Some(build_polygon_segs(pts)),
@@ -2325,6 +2727,8 @@ impl SparseSdfGrid {
                             }
                             if existing_changed {
                                 any_changed = true;
+                                let g0 = [bx * bs, by * bs, bz * bs];
+                                dirty_boxes.push((g0, [g0[0] + bs - 1, g0[1] + bs - 1, g0[2] + bs - 1]));
                                 dirty_keys.insert(okey);
                                 compact_brick(&mut self.bricks[level as usize], coord, band_limit);
                             }
@@ -2341,6 +2745,8 @@ impl SparseSdfGrid {
                                 &mut dirty_fg_max,
                             ) {
                                 any_changed = true;
+                                let g0 = [bx * bs, by * bs, bz * bs];
+                                dirty_boxes.push((g0, [g0[0] + bs - 1, g0[1] + bs - 1, g0[2] + bs - 1]));
                                 dirty_keys.insert(okey);
                                 self.bricks[level as usize]
                                     .insert(coord, BrickData::NarrowBand(arr));
@@ -2354,7 +2760,10 @@ impl SparseSdfGrid {
 
         if any_changed {
             self.last_dirty_bricks = dirty_keys;
-            Some((dirty_fg_min, dirty_fg_max))
+            Some(DirtyEditRegion {
+                bounds: (dirty_fg_min, dirty_fg_max),
+                boxes: dirty_boxes,
+            })
         } else {
             None
         }
@@ -2599,7 +3008,7 @@ impl SparseSdfGrid {
         }
 
         self.coarsen_solid_inside_siblings();
-        let _ = self.ensure_halo_and_balance(None);
+        let _ = self.ensure_halo_and_balance(None, None);
         self.enforce_all_seams();
         self.rebuild_all_surface_bricks();
     }
@@ -2740,7 +3149,7 @@ impl SparseSdfGrid {
                     self.last_dirty_bricks.insert(key);
                 }
             }
-            let _ = self.ensure_halo_and_balance(None);
+            let _ = self.ensure_halo_and_balance(None, None);
             self.enforce_all_seams();
             self.rebuild_all_surface_bricks();
 
@@ -2766,7 +3175,7 @@ impl SparseSdfGrid {
                         compact_brick(&mut self.bricks[level as usize], coord, band_limit);
                     }
                 }
-                let _ = self.ensure_halo_and_balance(None);
+                let _ = self.ensure_halo_and_balance(None, None);
                 self.enforce_all_seams();
                 self.rebuild_all_surface_bricks();
             }
@@ -3016,7 +3425,7 @@ impl SparseSdfGrid {
         }
 
         out.coarsen_solid_inside_siblings();
-        let _ = out.ensure_halo_and_balance(None);
+        let _ = out.ensure_halo_and_balance(None, None);
         out.enforce_all_seams();
         out.rebuild_all_surface_bricks();
         out
@@ -3601,7 +4010,7 @@ pub fn apply_oblique_slab_csg_from_contour(
         }
     }
 
-    let _ = grid.ensure_halo_and_balance(None);
+    let _ = grid.ensure_halo_and_balance(None, None);
     grid.enforce_all_seams();
     grid.rebuild_all_surface_bricks();
     grid.apply_slab(input, bounds);
@@ -3652,6 +4061,67 @@ fn compute_slab_bounds(input: &ObliqueSlabCsgInput<'_>) -> Option<SlabBoundsUv> 
     })
 }
 
+/// Applies Clinical 3D Push/Nudge via adaptive sparse-octree SDF spherical capsule CSG,
+/// automatically pushing out (union) when started inside or carving in (subtract) when outside.
+pub fn apply_sdf_sphere_nudge_3d(
+    mesh: &TriangleMesh,
+    cache: &mut Option<SparseSdfGrid>,
+    a_lps: [f64; 3],
+    b_lps: [f64; 3],
+    radius_mm: f64,
+    erase_override: Option<bool>,
+) -> Result<(TriangleMesh, bool)> {
+    if radius_mm <= 0.1 {
+        return Ok((mesh.clone(), cache.is_some()));
+    }
+    if mesh.is_empty() && erase_override == Some(true) {
+        return Ok((TriangleMesh::default(), cache.is_some()));
+    }
+
+    let cull_pad = radius_mm + 4.0;
+    let cull_min = [
+        a_lps[0].min(b_lps[0]) - cull_pad,
+        a_lps[1].min(b_lps[1]) - cull_pad,
+        a_lps[2].min(b_lps[2]) - cull_pad,
+    ];
+    let cull_max = [
+        a_lps[0].max(b_lps[0]) + cull_pad,
+        a_lps[1].max(b_lps[1]) + cull_pad,
+        a_lps[2].max(b_lps[2]) + cull_pad,
+    ];
+
+    if let Some(c) = cache.as_ref()
+        && let Some((ub_min, ub_max)) = c.untouched.bbox
+    {
+        let overlaps =
+            (0..3).all(|axis| ub_min[axis] <= cull_max[axis] && ub_max[axis] >= cull_min[axis]);
+        if overlaps {
+            *cache = None;
+        }
+    }
+
+    if let Some(c) = cache.as_mut() {
+        let erase = erase_override.unwrap_or_else(|| c.sample_lps(a_lps) >= 0.0);
+        c.apply_sphere_capsule_3d(a_lps, b_lps, radius_mm, erase);
+        return Ok((c.extract_mesh(), true));
+    }
+
+    let (active_mesh, untouched) = split_components_by_aabb(mesh, cull_min, cull_max);
+    if active_mesh.is_empty() && erase_override == Some(true) {
+        return Ok((mesh.clone(), false));
+    }
+
+    let mut grid = SparseSdfGrid::from_mesh_internal(&active_mesh, false, untouched);
+    let erase = erase_override.unwrap_or_else(|| grid.sample_lps(a_lps) >= 0.0);
+    let _ = grid.apply_sphere_capsule_bricks(a_lps, b_lps, radius_mm, erase);
+    let _ = grid.ensure_halo_and_balance(None, None);
+    grid.enforce_all_seams();
+    grid.rebuild_all_surface_bricks();
+    let edited = grid.extract_mesh();
+    *cache = Some(grid);
+    Ok((edited, false))
+}
+
 /// Incremental adaptive octree version of [`apply_oblique_slab_csg`] reusing bricks across strokes.
 pub fn apply_oblique_slab_csg_cached(
     cache: &mut Option<SparseSdfGrid>,
@@ -3700,7 +4170,7 @@ pub fn apply_oblique_slab_csg_cached(
 
     let mut grid = SparseSdfGrid::from_mesh_internal(&active_mesh, false, untouched);
     let _ = grid.apply_slab_bricks(input, bounds);
-    let _ = grid.ensure_halo_and_balance(None);
+    let _ = grid.ensure_halo_and_balance(None, None);
     grid.enforce_all_seams();
     grid.rebuild_all_surface_bricks();
     let edited = grid.extract_mesh();
@@ -3915,6 +4385,154 @@ fn z_in_spans(gz: i32, spans: &[(i32, i32)]) -> bool {
     spans.iter().any(|&(lo, hi)| gz >= lo && gz <= hi)
 }
 
+struct SphereCapsuleBrickEval {
+    s: i32,
+    g0: [i32; 3],
+    lx_range: [usize; 2],
+    ly_range: [usize; 2],
+    lz_range: [usize; 2],
+    a_v: DVec3,
+    b_v: DVec3,
+    radius_mm: f64,
+    reach: f64,
+    erase: bool,
+    band_limit: f32,
+}
+
+#[inline]
+fn dist_point_to_segment_3d(p: DVec3, a: DVec3, b: DVec3) -> f64 {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    if len2 <= 1e-12 {
+        return (p - a).length();
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    (p - (a + ab * t)).length()
+}
+
+#[inline]
+fn dist_sq_point_to_segment_precomp(p: DVec3, a: DVec3, ab: DVec3, inv_ab_len_sq: f64) -> f64 {
+    let ap = p - a;
+    if inv_ab_len_sq <= 0.0 {
+        return ap.length_squared();
+    }
+    let t = (ap.dot(ab) * inv_ab_len_sq).clamp(0.0, 1.0);
+    (ap - ab * t).length_squared()
+}
+
+fn apply_sphere_to_existing_brick(
+    arr: &mut [f32; BRICK_VOXELS],
+    ctx: &SphereCapsuleBrickEval,
+    dirty_gmin: &mut [i32; 3],
+    dirty_gmax: &mut [i32; 3],
+) -> bool {
+    let ab = ctx.b_v - ctx.a_v;
+    let ab_len_sq = ab.length_squared();
+    let inv_ab_len_sq = if ab_len_sq > 1e-18 {
+        1.0 / ab_len_sq
+    } else {
+        0.0
+    };
+    let reach_sq = ctx.reach * ctx.reach;
+    let mut changed = false;
+    for lz in ctx.lz_range[0]..=ctx.lz_range[1] {
+        let gz = ctx.g0[2] + (lz as i32) * ctx.s;
+        let pz = gz as f64 * BASE_CELL_MM;
+        let z_base = lz * 64;
+        for ly in ctx.ly_range[0]..=ctx.ly_range[1] {
+            let gy = ctx.g0[1] + (ly as i32) * ctx.s;
+            let py = gy as f64 * BASE_CELL_MM;
+            let row_base = z_base + ly * BRICK_DIM;
+            for lx in ctx.lx_range[0]..=ctx.lx_range[1] {
+                let gx = ctx.g0[0] + (lx as i32) * ctx.s;
+                let d_sq = dist_sq_point_to_segment_precomp(
+                    DVec3::new(gx as f64 * BASE_CELL_MM, py, pz),
+                    ctx.a_v,
+                    ab,
+                    inv_ab_len_sq,
+                );
+                if d_sq > reach_sq {
+                    continue;
+                }
+                let sd = (d_sq.sqrt() - ctx.radius_mm) as f32;
+                let lidx = row_base + lx;
+                let cur = arr[lidx];
+                let next = (if ctx.erase { cur.max(-sd) } else { cur.min(sd) })
+                    .clamp(-ctx.band_limit, ctx.band_limit);
+                if (next - cur).abs() > 1e-6 {
+                    arr[lidx] = next;
+                    changed = true;
+                    dirty_gmin[0] = dirty_gmin[0].min(gx);
+                    dirty_gmin[1] = dirty_gmin[1].min(gy);
+                    dirty_gmin[2] = dirty_gmin[2].min(gz);
+                    dirty_gmax[0] = dirty_gmax[0].max(gx);
+                    dirty_gmax[1] = dirty_gmax[1].max(gy);
+                    dirty_gmax[2] = dirty_gmax[2].max(gz);
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn apply_sphere_to_uniform_brick(
+    init_val: f32,
+    ctx: &SphereCapsuleBrickEval,
+    dirty_gmin: &mut [i32; 3],
+    dirty_gmax: &mut [i32; 3],
+) -> Option<Box<[f32; BRICK_VOXELS]>> {
+    let ab = ctx.b_v - ctx.a_v;
+    let ab_len_sq = ab.length_squared();
+    let inv_ab_len_sq = if ab_len_sq > 1e-18 {
+        1.0 / ab_len_sq
+    } else {
+        0.0
+    };
+    let reach_sq = ctx.reach * ctx.reach;
+    let mut scratch: Option<Box<[f32; BRICK_VOXELS]>> = None;
+    for lz in ctx.lz_range[0]..=ctx.lz_range[1] {
+        let gz = ctx.g0[2] + (lz as i32) * ctx.s;
+        let pz = gz as f64 * BASE_CELL_MM;
+        let z_base = lz * 64;
+        for ly in ctx.ly_range[0]..=ctx.ly_range[1] {
+            let gy = ctx.g0[1] + (ly as i32) * ctx.s;
+            let py = gy as f64 * BASE_CELL_MM;
+            let row_base = z_base + ly * BRICK_DIM;
+            for lx in ctx.lx_range[0]..=ctx.lx_range[1] {
+                let gx = ctx.g0[0] + (lx as i32) * ctx.s;
+                let d_sq = dist_sq_point_to_segment_precomp(
+                    DVec3::new(gx as f64 * BASE_CELL_MM, py, pz),
+                    ctx.a_v,
+                    ab,
+                    inv_ab_len_sq,
+                );
+                if d_sq > reach_sq {
+                    continue;
+                }
+                let sd = (d_sq.sqrt() - ctx.radius_mm) as f32;
+                let next = (if ctx.erase {
+                    init_val.max(-sd)
+                } else {
+                    init_val.min(sd)
+                })
+                .clamp(-ctx.band_limit, ctx.band_limit);
+                if (next - init_val).abs() > 1e-6 {
+                    let lidx = row_base + lx;
+                    let arr = scratch.get_or_insert_with(|| Box::new([init_val; BRICK_VOXELS]));
+                    arr[lidx] = next;
+                    dirty_gmin[0] = dirty_gmin[0].min(gx);
+                    dirty_gmin[1] = dirty_gmin[1].min(gy);
+                    dirty_gmin[2] = dirty_gmin[2].min(gz);
+                    dirty_gmax[0] = dirty_gmax[0].max(gx);
+                    dirty_gmax[1] = dirty_gmax[1].max(gy);
+                    dirty_gmax[2] = dirty_gmax[2].max(gz);
+                }
+            }
+        }
+    }
+    scratch
+}
+
 struct SlabBrickEval<'a> {
     s: i32,
     h: f64,
@@ -3989,13 +4607,14 @@ fn apply_slab_to_existing_brick(
                 };
                 let lidx = row_base + lx;
                 let cur = arr[lidx];
-                let next = if ctx.erase {
+                let next = (if ctx.erase {
                     cur.max(-slab)
                 } else {
                     cur.min(slab)
-                };
+                })
+                .clamp(-ctx.band_limit, ctx.band_limit);
                 if (next - cur).abs() > 1e-6 {
-                    arr[lidx] = next.clamp(-ctx.band_limit, ctx.band_limit);
+                    arr[lidx] = next;
                     changed = true;
                     dirty_gmin[0] = dirty_gmin[0].min(gx);
                     dirty_gmin[1] = dirty_gmin[1].min(gy);
@@ -4030,15 +4649,16 @@ fn apply_slab_to_uniform_brick(
                 let Some(slab) = eval_slab_at(ctx, gx as f64 * BASE_CELL_MM, py, pz) else {
                     continue;
                 };
-                let next = if ctx.erase {
+                let next = (if ctx.erase {
                     init_val.max(-slab)
                 } else {
                     init_val.min(slab)
-                };
+                })
+                .clamp(-ctx.band_limit, ctx.band_limit);
                 if (next - init_val).abs() > 1e-6 {
                     let lidx = row_base + lx;
                     let arr = scratch.get_or_insert_with(|| Box::new([init_val; BRICK_VOXELS]));
-                    arr[lidx] = next.clamp(-ctx.band_limit, ctx.band_limit);
+                    arr[lidx] = next;
                     dirty_gmin[0] = dirty_gmin[0].min(gx);
                     dirty_gmin[1] = dirty_gmin[1].min(gy);
                     dirty_gmin[2] = dirty_gmin[2].min(gz);

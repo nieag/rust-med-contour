@@ -1,11 +1,25 @@
 .topbar {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 0 12px;
+  gap: 6px;
+  padding: 0 10px;
   background: var(--panel);
   border-bottom: 1px solid var(--border);
+  white-space: nowrap;
   overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.topbar > * {
+  flex-shrink: 0;
+}
+
+.topbarGroup {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
 }
 
 .statusbar {

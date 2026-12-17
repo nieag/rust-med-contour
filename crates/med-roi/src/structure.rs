@@ -8,11 +8,12 @@ use crate::contour::{ContourBrushStroke, ContourPolygon, ContourSet, ObliqueBrus
 use crate::convert::{
     MeshSliceBvh, ObliqueSlabCsgInput, SdfDebugSnapshot, SdfGridCache, SlabShape2D,
     apply_oblique_slab_csg_cached, apply_oblique_slab_csg_from_contour, apply_sdf_boolean_op,
-    apply_sdf_curvature_smooth, apply_sdf_margin_mm, build_mesh_slice_bvh, contour_to_mesh,
-    contour_to_voxel, mesh_to_contour, mesh_to_voxel, slice_mesh_on_plane_frame_with_bvh,
-    voxel_to_contour, voxel_to_mesh,
+    apply_sdf_curvature_smooth, apply_sdf_margin_mm, apply_sdf_sphere_nudge_3d,
+    build_mesh_slice_bvh, contour_to_mesh, contour_to_voxel, mesh_to_contour, mesh_to_voxel,
+    slice_mesh_on_plane_frame_with_bvh, voxel_to_contour, voxel_to_mesh,
 };
 use crate::mesh::TriangleMesh;
+use crate::spline::resolve_spline_edit_2d;
 use crate::types::{
     BooleanOp, CacheStatus, ConversionEvent, RepresentationKind, RoiId, RoiMetadata, RoiMetrics,
 };
@@ -611,6 +612,96 @@ impl RoiStructure {
         )
     }
 
+    /// Resolves a smooth Catmull-Rom spline drawn on `frame` into a create, add,
+    /// slice-through removal, or interior-hole edit on the ROI.
+    pub fn apply_spline_edit(
+        &mut self,
+        geom: &VolumeGeometry,
+        frame: &PlaneFrame,
+        control_points_lps: &[[f64; 3]],
+    ) -> Result<()> {
+        if control_points_lps.len() < 2 {
+            return Ok(());
+        }
+        let ctrl_uv: Vec<[f64; 2]> = control_points_lps
+            .iter()
+            .map(|&p| frame.lps_to_uv_mm(p))
+            .collect();
+
+        if self.authoritative == RepresentationKind::Contour {
+            let _ = self.ensure_contour(geom)?;
+            let can_keep_contour = self.contour.as_ref().is_some_and(|c| {
+                c.data.slices.is_empty() || c.data.effective_basis(geom).is_parallel_to(frame)
+            });
+            if can_keep_contour {
+                let mut rep = self
+                    .contour
+                    .take()
+                    .ok_or_else(|| MedError::ConversionFailed("contour cache missing".into()))?;
+                let existing_uv: Vec<Vec<[f64; 2]>> = {
+                    let basis = rep.data.effective_basis(geom);
+                    let slice_k = basis.slice_index_for(frame.origin_lps);
+                    rep.data
+                        .slices
+                        .get(&slice_k)
+                        .map(|polys| {
+                            polys
+                                .iter()
+                                .filter(|p| p.points_lps.len() >= 3)
+                                .map(|p| {
+                                    p.points_lps
+                                        .iter()
+                                        .map(|&pt| frame.lps_to_uv_mm(pt))
+                                        .collect()
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                if let Some(op) = resolve_spline_edit_2d(&existing_uv, &ctrl_uv) {
+                    if Arc::make_mut(&mut rep.data).apply_polygon_boolean_on_plane_frame(
+                        geom,
+                        frame,
+                        &op.polygon_uv,
+                        op.erase,
+                    ) {
+                        self.generation += 1;
+                        rep.generation = self.generation;
+                        self.contour = Some(rep);
+                        self.voxel = None;
+                        self.mesh = None;
+                        self.sdf_cache = None;
+                        self.cached_metrics = None;
+                        return Ok(());
+                    }
+                    self.contour = Some(rep);
+                } else {
+                    self.contour = Some(rep);
+                    return Ok(());
+                }
+            }
+        }
+
+        let existing_loops_lps = self.slice_mesh_on_plane_frame_cached(geom, frame)?;
+        let existing_uv: Vec<Vec<[f64; 2]>> = existing_loops_lps
+            .iter()
+            .map(|lp| lp.iter().map(|&p| frame.lps_to_uv_mm(p)).collect())
+            .collect();
+        let Some(op) = resolve_spline_edit_2d(&existing_uv, &ctrl_uv) else {
+            return Ok(());
+        };
+        let half_t = (frame.slice_step_mm * 0.65).max(0.75);
+        self.apply_slab_csg(
+            geom,
+            &ObliqueSlabCsgInput {
+                frame,
+                shape: SlabShape2D::Polygon(&op.polygon_uv),
+                half_thickness_mm: half_t,
+                erase: op.erase,
+            },
+        )
+    }
+
     fn apply_slab_csg(
         &mut self,
         geom: &VolumeGeometry,
@@ -990,6 +1081,93 @@ impl RoiStructure {
             .as_ref()
             .ok_or_else(|| MedError::ConversionFailed("slice BVH missing".into()))?;
         Ok(slice_mesh_on_plane_frame_with_bvh(&mesh, &bvh.data, frame))
+    }
+
+    /// Applies Clinical 3D Push/Nudge along `(center_lps, center_lps + delta_lps)` in sparse SDF space,
+    /// keeping the surface watertight and fold-free across any drag distance.
+    pub fn apply_nudge_3d(
+        &mut self,
+        geom: &VolumeGeometry,
+        center_lps: [f32; 3],
+        radius_mm: f32,
+        delta_lps: [f32; 3],
+    ) -> Result<()> {
+        let a = [
+            center_lps[0] as f64,
+            center_lps[1] as f64,
+            center_lps[2] as f64,
+        ];
+        let b = [
+            center_lps[0] as f64 + delta_lps[0] as f64,
+            center_lps[1] as f64 + delta_lps[1] as f64,
+            center_lps[2] as f64 + delta_lps[2] as f64,
+        ];
+        self.apply_sphere_nudge_inner(geom, a, b, radius_mm as f64, None)
+    }
+
+    /// Applies a 3D spherical push-out or pull-in sculpt impulse through the sparse SDF engine.
+    pub fn apply_sculpt_3d(
+        &mut self,
+        geom: &VolumeGeometry,
+        center_lps: [f32; 3],
+        radius_mm: f32,
+        push_out: bool,
+    ) -> Result<()> {
+        let c = [
+            center_lps[0] as f64,
+            center_lps[1] as f64,
+            center_lps[2] as f64,
+        ];
+        self.apply_sphere_nudge_inner(geom, c, c, radius_mm as f64, Some(!push_out))
+    }
+
+    fn apply_sphere_nudge_inner(
+        &mut self,
+        geom: &VolumeGeometry,
+        a_lps: [f64; 3],
+        b_lps: [f64; 3],
+        radius_mm: f64,
+        erase_override: Option<bool>,
+    ) -> Result<()> {
+        let current_gen = self.generation;
+        let _ = self.ensure_mesh(geom)?;
+        let mesh_rep = self
+            .mesh
+            .as_ref()
+            .ok_or_else(|| MedError::ConversionFailed("mesh cache missing after ensure".into()))?;
+        let mut cache_opt = self
+            .sdf_cache
+            .take()
+            .filter(|c| c.generation == current_gen)
+            .map(|c| Arc::unwrap_or_clone(c.data));
+        let (next_mesh, hit) = apply_sdf_sphere_nudge_3d(
+            &mesh_rep.data,
+            &mut cache_opt,
+            a_lps,
+            b_lps,
+            radius_mm,
+            erase_override,
+        )?;
+        if hit {
+            self.sdf_cache_hits += 1;
+        } else {
+            self.sdf_cache_rebuilds += 1;
+        }
+        self.generation += 1;
+        self.authoritative = RepresentationKind::Mesh;
+        self.mesh = Some(CachedRep {
+            generation: self.generation,
+            data: Arc::new(next_mesh),
+        });
+        self.sdf_cache = cache_opt.map(|data| CachedRep {
+            generation: self.generation,
+            data: Arc::new(data),
+        });
+        self.slice_bvh = None;
+        self.voxel = None;
+        self.contour = None;
+        self.cached_metrics = None;
+        Ok(())
     }
 
     /// Returns a 3D/2D sparse SDF debug snapshot, lazily populating `sdf_cache` if needed.

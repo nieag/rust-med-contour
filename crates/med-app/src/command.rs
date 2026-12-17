@@ -146,6 +146,13 @@ pub enum EditCommand {
         frame: PlaneFrame,
         points_lps: Vec<[f64; 3]>,
     },
+    ApplySpline {
+        roi_id: RoiId,
+        frame: Option<PlaneFrame>,
+        plane: SlicePlane,
+        slice_index: usize,
+        control_points_lps: Vec<[f64; 3]>,
+    },
     Undo,
     Redo,
 }

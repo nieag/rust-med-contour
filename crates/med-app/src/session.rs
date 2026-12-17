@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use med_core::{ImageVolume, MedError, Result, WindowLevel};
+use med_core::{ImageVolume, MedError, PlaneFrame, Result, WindowLevel};
 use med_io::{
     PhantomKind, generate_phantom, read_dicom_ct_slices_bytes, read_nifti_bytes,
     read_rtstruct_bytes, write_nifti_gz_bytes, write_rtstruct_bytes,
@@ -297,10 +297,7 @@ impl WorkspaceSession {
             } => {
                 self.push_undo();
                 let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.mutate_mesh(&geom, |mesh| {
-                    mesh.sculpt_brush(*center_lps, *radius_mm, *displacement_mm);
-                    Ok(())
-                })?;
+                roi.apply_sculpt_3d(&geom, *center_lps, *radius_mm, *displacement_mm >= 0.0)?;
             }
             EditCommand::DeformMesh {
                 roi_id,
@@ -310,10 +307,7 @@ impl WorkspaceSession {
             } => {
                 self.push_undo();
                 let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.mutate_mesh(&geom, |mesh| {
-                    mesh.deform_3d(*center_lps, *radius_mm, *delta_lps);
-                    Ok(())
-                })?;
+                roi.apply_nudge_3d(&geom, *center_lps, *radius_mm, *delta_lps)?;
             }
             EditCommand::SetWindowLevel { center, width } => {
                 self.view_state.window_level = WindowLevel::new(*center, *width);
@@ -398,6 +392,24 @@ impl WorkspaceSession {
                 self.push_undo();
                 let roi = self.rois.get_mut_or_err(*roi_id)?;
                 roi.apply_oblique_polygon(&geom, frame, points_lps.clone())?;
+            }
+            EditCommand::ApplySpline {
+                roi_id,
+                frame,
+                plane,
+                slice_index,
+                control_points_lps,
+            } => {
+                if control_points_lps.len() < 2 {
+                    return Err(MedError::InvalidRoi(
+                        "spline requires at least 2 control points".into(),
+                    ));
+                }
+                let active_frame =
+                    frame.unwrap_or_else(|| PlaneFrame::from_orthogonal(&geom, *plane, *slice_index));
+                self.push_undo();
+                let roi = self.rois.get_mut_or_err(*roi_id)?;
+                roi.apply_spline_edit(&geom, &active_frame, control_points_lps)?;
             }
             EditCommand::Undo => {
                 let prev = self

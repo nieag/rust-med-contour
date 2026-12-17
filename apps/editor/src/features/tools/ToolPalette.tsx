@@ -16,10 +16,18 @@ const TOOLS: { id: ToolMode; label: string; backendHint: string }[] = [
   { id: "crosshair", label: "Crosshair", backendHint: "NAV" },
   { id: "brush", label: "Contour Brush", backendHint: "CONTOUR" },
   { id: "eraser", label: "Contour Eraser", backendHint: "CONTOUR" },
-  { id: "contour_draw", label: "Draw Polygon", backendHint: "CONTOUR" },
-  { id: "deform", label: "Deform 3D", backendHint: "MESH" },
-  { id: "sculpt_push", label: "Sculpt +Push", backendHint: "MESH" },
-  { id: "sculpt_pull", label: "Sculpt -Pull", backendHint: "MESH" },
+  { id: "spline", label: "Smooth Spline", backendHint: "SPLINE" },
+  { id: "deform", label: "Nudge 3D", backendHint: "SDF 3D" },
+  { id: "sculpt_push", label: "Sculpt +Push", backendHint: "SDF 3D" },
+  { id: "sculpt_pull", label: "Sculpt -Pull", backendHint: "SDF 3D" },
+];
+
+const SDF_DEBUG_LEGEND: { color: string; label: string }[] = [
+  { color: "#38bdf8", label: "L0 Coarse 1.6mm (12.8mm)" },
+  { color: "#a68cfa", label: "L1 Medium 0.8mm (6.4mm)" },
+  { color: "#fabf24", label: "L2 Fine 0.4mm (3.2mm)" },
+  { color: "#ff6b2e", label: "Dirty Recent Edit" },
+  { color: "#2673d9", label: "Solid Inside Brick" },
 ];
 
 export function ToolPalette({
@@ -255,21 +263,60 @@ export function ToolPalette({
                   Margin -3mm
                 </button>
               </div>
-              <button
-                className="btn"
-                onClick={() =>
-                  onCommand({
-                    type: "smooth_mesh",
-                    roi_id: selectedRoi.id,
-                    iterations: 3,
-                    lambda: 0.5,
-                  })
-                }
-              >
-                Taubin Smooth Mesh (3x)
-              </button>
+              <div className="btn-grid">
+                <button
+                  className="btn"
+                  onClick={() =>
+                    onCommand({
+                      type: "curvature_smooth_roi",
+                      roi_id: selectedRoi.id,
+                      iterations: 3,
+                    })
+                  }
+                >
+                  Curv Smooth (3x)
+                </button>
+                <button
+                  className="btn"
+                  onClick={() =>
+                    onCommand({
+                      type: "smooth_mesh",
+                      roi_id: selectedRoi.id,
+                      iterations: 3,
+                      lambda: 0.5,
+                    })
+                  }
+                >
+                  Taubin Smooth
+                </button>
+              </div>
             </div>
           </div>
+
+          {viewState?.show_sdf_debug && (
+            <div>
+              <h3 className="section-title">Octree SDF Debug</h3>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 10 }}>
+                {SDF_DEBUG_LEGEND.map((item) => (
+                  <div
+                    key={item.label}
+                    style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--muted)" }}
+                  >
+                    <span
+                      style={{
+                        width: 9,
+                        height: 9,
+                        borderRadius: 2,
+                        background: item.color,
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span>{item.label}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div>
             <h3 className="section-title">Model Prediction (Voxel)</h3>
@@ -323,7 +370,7 @@ export function ToolPalette({
       <div style={{ marginTop: "auto", fontSize: 11, color: "var(--muted)", lineHeight: 1.4 }}>
         <div>Wheel: Scroll MPR slice / Zoom 3D</div>
         <div>Right-drag MPR: Window / Level</div>
-        <div>Drag 3D: Orbit Surface Nets</div>
+        <div>Drag 3D: Orbit Dual Contouring</div>
       </div>
     </aside>
   );

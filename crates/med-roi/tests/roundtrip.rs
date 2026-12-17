@@ -1392,3 +1392,155 @@ fn adaptive_octree_mixed_levels_2_to_1_balanced_and_watertight() -> med_core::Re
     }
     Ok(())
 }
+
+#[test]
+fn sdf_nudge_3d_push_out_and_push_in_watertight_no_folds() -> med_core::Result<()> {
+    let geom = sphere_geom()?;
+    let mask = make_sphere_mask(&geom, 20.0)?;
+    let mesh = voxel_to_mesh(&mask)?;
+    let meta = RoiMetadata::new("Nudge3DSphere", [245, 76, 76, 255], RtRoiType::Gtv);
+    let mut roi = RoiStructure::from_mesh(RoiId(33), meta, mesh);
+    let vol_orig = roi.ensure_mesh(&geom)?.signed_volume_cc();
+
+    for i in 0..4 {
+        let x = 14.0 + i as f32 * 3.0;
+        roi.apply_nudge_3d(&geom, [x, 0.0, 0.0], 8.0, [3.0, 0.0, 0.0])?;
+    }
+    let pushed_out = roi.ensure_mesh(&geom)?.clone();
+    assert_closed_surface(&pushed_out, "nudge_3d_push_out");
+    let vol_out = pushed_out.signed_volume_cc();
+    assert!(
+        vol_out > vol_orig + 1.0,
+        "expected outward 3D nudge to increase volume ({vol_orig:.2} -> {vol_out:.2} cc)"
+    );
+    let loops_out = slice_mesh_on_plane(&pushed_out, &geom, SlicePlane::Axial, 32);
+    assert_eq!(
+        loops_out.len(),
+        1,
+        "expected single clean contour loop after outward 3D nudge, got {}",
+        loops_out.len()
+    );
+
+    for i in 0..5 {
+        let x = 38.0 - i as f32 * 3.0;
+        roi.apply_nudge_3d(&geom, [x, 0.0, 0.0], 8.0, [-3.0, 0.0, 0.0])?;
+    }
+    let pushed_in = roi.ensure_mesh(&geom)?.clone();
+    assert_closed_surface(&pushed_in, "nudge_3d_push_in");
+    let vol_in = pushed_in.signed_volume_cc();
+    assert!(
+        vol_in < vol_out - 1.0,
+        "expected inward 3D nudge to decrease volume ({vol_out:.2} -> {vol_in:.2} cc)"
+    );
+    let loops_in = slice_mesh_on_plane(&pushed_in, &geom, SlicePlane::Axial, 32);
+    assert_eq!(
+        loops_in.len(),
+        1,
+        "expected single clean contour loop after inward 3D nudge, got {}",
+        loops_in.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn smooth_spline_create_add_slice_remove_and_hole() -> med_core::Result<()> {
+    let geom = sphere_geom()?;
+    let mut roi = RoiStructure::new_empty(
+        RoiId(34),
+        RoiMetadata::new("SplineRoi", [245, 76, 76, 255], RtRoiType::Gtv),
+        RepresentationKind::Mesh,
+        &geom,
+    )?;
+    let frame = PlaneFrame::from_orthogonal(&geom, SlicePlane::Axial, 32);
+    let z = frame.origin_lps[2];
+
+    roi.apply_spline_edit(
+        &geom,
+        &frame,
+        &[
+            [-14.0, 0.0, z],
+            [0.0, -14.0, z],
+            [14.0, 0.0, z],
+            [0.0, 14.0, z],
+        ],
+    )?;
+    let created = roi.ensure_mesh(&geom)?.clone();
+    assert_closed_surface(&created, "spline_created");
+    let v_created = created.signed_volume_cc();
+    assert!(
+        v_created > 0.5,
+        "expected created spline slab volume > 0.5cc, got {v_created:.2}"
+    );
+    let created_loops = slice_mesh_on_plane_frame(&created, &frame);
+    assert_eq!(created_loops.len(), 1);
+    assert!(
+        created_loops[0].len() >= 16,
+        "expected smooth spline contour (>= 16 pts), got {}",
+        created_loops[0].len()
+    );
+
+    roi.apply_spline_edit(
+        &geom,
+        &frame,
+        &[
+            [6.0, -4.0, z],
+            [22.0, -6.0, z],
+            [22.0, 6.0, z],
+            [6.0, 4.0, z],
+        ],
+    )?;
+    let added = roi.ensure_mesh(&geom)?.clone();
+    assert_closed_surface(&added, "spline_added_lobe");
+    let v_added = added.signed_volume_cc();
+    assert!(
+        v_added > v_created + 0.1,
+        "expected outward bridge spline to add volume ({v_created:.2} -> {v_added:.2})"
+    );
+    assert_eq!(slice_mesh_on_plane_frame(&added, &frame).len(), 1);
+
+    roi.apply_spline_edit(
+        &geom,
+        &frame,
+        &[
+            [-6.0, -24.0, z],
+            [-6.0, 0.0, z],
+            [-6.0, 24.0, z],
+        ],
+    )?;
+    let sliced = roi.ensure_mesh(&geom)?.clone();
+    assert_closed_surface(&sliced, "spline_sliced_off");
+    let v_sliced = sliced.signed_volume_cc();
+    assert!(
+        v_sliced < v_added - 0.1,
+        "expected slice-through spline to remove area ({v_added:.2} -> {v_sliced:.2})"
+    );
+    assert_eq!(
+        slice_mesh_on_plane_frame(&sliced, &frame).len(),
+        1,
+        "expected single clean remaining loop after slice-through removal"
+    );
+
+    roi.apply_spline_edit(
+        &geom,
+        &frame,
+        &[
+            [0.0, -4.0, z],
+            [5.0, 0.0, z],
+            [0.0, 4.0, z],
+            [-3.0, 0.0, z],
+        ],
+    )?;
+    let holed = roi.ensure_mesh(&geom)?.clone();
+    assert_closed_surface(&holed, "spline_interior_hole");
+    let v_holed = holed.signed_volume_cc();
+    assert!(
+        v_holed < v_sliced - 0.02,
+        "expected interior spline hole to decrease volume ({v_sliced:.2} -> {v_holed:.2})"
+    );
+    assert_eq!(
+        slice_mesh_on_plane_frame(&holed, &frame).len(),
+        2,
+        "expected outer loop + inner hole loop on slice"
+    );
+    Ok(())
+}

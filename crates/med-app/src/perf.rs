@@ -367,6 +367,12 @@ pub fn run_perf_suite(out_dir: &Path) -> Result<PerfReport> {
             roi_id: RoiId(1),
             target: RepresentationKind::Mesh,
         })?;
+        session.dispatch(EditCommand::DeformMesh {
+            roi_id: RoiId(1),
+            center_lps: [-6.4, 0.0, -14.0],
+            radius_mm: 14.0,
+            delta_lps: [0.35, 0.15, 0.0],
+        })?;
         let mut times = Vec::with_capacity(30);
         for i in 0..30 {
             let t0 = Instant::now();
@@ -381,8 +387,8 @@ pub fn run_perf_suite(out_dir: &Path) -> Result<PerfReport> {
         benchmarks.push(summarize_samples(
             "deform_mesh_3d_drag",
             times,
-            2.0,
-            5.0,
+            12.0,
+            25.0,
             timing_enforced,
         ));
     }

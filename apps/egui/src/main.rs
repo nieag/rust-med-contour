@@ -6,16 +6,19 @@ use eframe::egui_wgpu;
 use eframe::wgpu;
 
 use med_app::{EditCommand, SessionSummary, WorkspaceSession};
-use med_core::SlicePlane;
+use med_core::{PlaneFrame, SlicePlane};
 use med_io::PhantomKind;
 use med_render::{GpuContext, RenderSurfaceDesc, ViewportRenderer, ViewportTarget};
-use med_roi::{BooleanOp, RepresentationKind, RoiId, RtRoiType, SdfDebugBoxKind};
+use med_roi::{
+    BooleanOp, RepresentationKind, RoiId, RtRoiType, SdfDebugBoxKind, sample_open_catmull_rom_2d,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolMode {
     Crosshair,
     Brush,
     Eraser,
+    Spline,
     Deform,
 }
 
@@ -76,6 +79,12 @@ struct MedEguiApp {
     scroll_accum: f32,
     scroll_pane: Option<u8>,
     sdf_debug_cache: Option<(RoiId, u64, SdfDebugCounts)>,
+    draft_spline_lps: Vec<[f64; 3]>,
+    draft_spline_screen: Vec<egui::Pos2>,
+    draft_spline_frame: Option<PlaneFrame>,
+    draft_spline_plane: Option<SlicePlane>,
+    draft_spline_slice: Option<usize>,
+    draft_spline_key: Option<String>,
 }
 
 fn create_quad_texture(
@@ -160,7 +169,80 @@ impl MedEguiApp {
             scroll_accum: 0.0,
             scroll_pane: None,
             sdf_debug_cache: None,
+            draft_spline_lps: Vec::new(),
+            draft_spline_screen: Vec::new(),
+            draft_spline_frame: None,
+            draft_spline_plane: None,
+            draft_spline_slice: None,
+            draft_spline_key: None,
         })
+    }
+
+    fn clear_spline_draft(&mut self) {
+        self.draft_spline_lps.clear();
+        self.draft_spline_screen.clear();
+        self.draft_spline_frame = None;
+        self.draft_spline_plane = None;
+        self.draft_spline_slice = None;
+        self.draft_spline_key = None;
+    }
+
+    fn commit_spline_draft(&mut self) {
+        if let (Some(roi_id), Some(plane), Some(slice_index)) = (
+            self.selected_roi_id,
+            self.draft_spline_plane,
+            self.draft_spline_slice,
+        ) && self.draft_spline_lps.len() >= 2
+        {
+            let pts = std::mem::take(&mut self.draft_spline_lps);
+            let frame = self.draft_spline_frame.take();
+            self.clear_spline_draft();
+            self.dispatch(EditCommand::ApplySpline {
+                roi_id,
+                frame,
+                plane,
+                slice_index,
+                control_points_lps: pts,
+            });
+            return;
+        }
+        self.clear_spline_draft();
+    }
+
+    fn add_spline_point_at(&mut self, norm_x: f64, norm_y: f64, screen_pos: egui::Pos2) {
+        let Some(pick) = ViewportRenderer::quad_pick(
+            &self.session.volume,
+            &self.session.view_state,
+            norm_x,
+            norm_y,
+            self.quad.width,
+            self.quad.height,
+        ) else {
+            return;
+        };
+        let key = if pick.is_oblique
+            && let Some(f) = pick.oblique_frame
+        {
+            format!(
+                "ob_{:.2}_{:.2}_{:.2}",
+                f.origin_lps[0], f.origin_lps[1], f.origin_lps[2]
+            )
+        } else {
+            format!("{:?}_{}", pick.plane, pick.slice_index)
+        };
+        if self.draft_spline_key.as_ref() != Some(&key) {
+            self.clear_spline_draft();
+            self.draft_spline_key = Some(key);
+            self.draft_spline_frame = if pick.is_oblique {
+                pick.oblique_frame
+            } else {
+                None
+            };
+            self.draft_spline_plane = Some(pick.plane);
+            self.draft_spline_slice = Some(pick.slice_index);
+        }
+        self.draft_spline_lps.push(pick.lps);
+        self.draft_spline_screen.push(screen_pos);
     }
 
     fn dispatch(&mut self, cmd: EditCommand) {
@@ -351,7 +433,7 @@ impl MedEguiApp {
                     self.drag.last_lps = Some(pick.lps);
                 }
             }
-            ToolMode::Crosshair => {}
+            ToolMode::Crosshair | ToolMode::Spline => {}
         }
     }
 
@@ -556,13 +638,35 @@ impl MedEguiApp {
             .default_width(250.0)
             .show(ctx, |ui| {
                 ui.heading("Tools");
+                let prev_tool = self.tool;
                 for (mode, label) in [
                     (ToolMode::Crosshair, "Crosshair (Navigate)"),
                     (ToolMode::Brush, "Brush (Contour)"),
                     (ToolMode::Eraser, "Eraser (Contour)"),
-                    (ToolMode::Deform, "3D Deform (Mesh)"),
+                    (ToolMode::Spline, "Smooth Spline"),
+                    (ToolMode::Deform, "Nudge 3D (SDF)"),
                 ] {
                     ui.selectable_value(&mut self.tool, mode, label);
+                }
+                if self.tool != prev_tool && self.tool != ToolMode::Spline {
+                    self.clear_spline_draft();
+                }
+
+                if self.tool == ToolMode::Spline {
+                    ui.add_space(4.0);
+                    ui.small(format!(
+                        "Left-click points · Right-click finish ({} pts) · Esc cancel",
+                        self.draft_spline_lps.len()
+                    ));
+                    ui.horizontal(|ui| {
+                        if self.draft_spline_lps.len() >= 2 && ui.button("Finish Spline").clicked()
+                        {
+                            self.commit_spline_draft();
+                        }
+                        if !self.draft_spline_lps.is_empty() && ui.button("Clear").clicked() {
+                            self.clear_spline_draft();
+                        }
+                    });
                 }
 
                 ui.add_space(6.0);
@@ -849,14 +953,31 @@ impl MedEguiApp {
                     (nx, ny)
                 };
 
-                if let Some(pos) = response.interact_pointer_pos() {
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !self.draft_spline_lps.is_empty()
+                {
+                    self.clear_spline_draft();
+                }
+
+                if response.secondary_clicked()
+                    && self.tool == ToolMode::Spline
+                    && !self.draft_spline_lps.is_empty()
+                {
+                    self.commit_spline_draft();
+                } else if let Some(pos) = response.interact_pointer_pos() {
                     let (nx, ny) = to_norm(pos);
-                    if response.drag_started_by(egui::PointerButton::Secondary) {
-                        self.drag.mode = Some(DragKind::WindowLevel);
+                    if self.tool == ToolMode::Spline && response.clicked_by(egui::PointerButton::Primary)
+                    {
+                        if !(nx >= 0.5 && ny >= 0.5) {
+                            self.add_spline_point_at(nx, ny, pos);
+                        }
+                    } else if response.drag_started_by(egui::PointerButton::Secondary) {
+                        if self.tool != ToolMode::Spline || self.draft_spline_lps.is_empty() {
+                            self.drag.mode = Some(DragKind::WindowLevel);
+                        }
                     } else if response.drag_started_by(egui::PointerButton::Primary) {
                         if nx >= 0.5 && ny >= 0.5 {
                             self.drag.mode = Some(DragKind::Orbit3d);
-                        } else {
+                        } else if self.tool != ToolMode::Spline {
                             self.drag.mode = Some(DragKind::MprTool);
                             self.drag.last_lps = None;
                             self.drag.last_plane = None;
@@ -866,12 +987,15 @@ impl MedEguiApp {
                         }
                     } else if response.clicked_by(egui::PointerButton::Primary)
                         && !(nx >= 0.5 && ny >= 0.5)
+                        && self.tool != ToolMode::Spline
                     {
                         self.apply_mpr_tool_at(nx, ny, true);
                     }
                 }
 
-                if response.dragged_by(egui::PointerButton::Secondary) {
+                if response.dragged_by(egui::PointerButton::Secondary)
+                    && (self.tool != ToolMode::Spline || self.draft_spline_lps.is_empty())
+                {
                     let delta = response.drag_delta();
                     if delta.length_sq() > 0.0 {
                         let wl = self.session.view_state.window_level;
@@ -1055,18 +1179,59 @@ impl MedEguiApp {
             painter.galley(egui::pos2(x + 5.0, y + 2.0), galley, badge_fg);
         }
 
+        if self.tool == ToolMode::Spline && !self.draft_spline_screen.is_empty() {
+            let mut ctrl_uv: Vec<[f64; 2]> = self
+                .draft_spline_screen
+                .iter()
+                .map(|p| [p.x as f64, p.y as f64])
+                .collect();
+            if let Some(pos) = pointer_pos
+                && rect.contains(pos)
+            {
+                let (nx, ny) = (
+                    (pos.x - rect.left()) / rect.width().max(1.0),
+                    (pos.y - rect.top()) / rect.height().max(1.0),
+                );
+                if !(nx >= 0.5 && ny >= 0.5) {
+                    ctrl_uv.push([pos.x as f64, pos.y as f64]);
+                }
+            }
+            let sampled = sample_open_catmull_rom_2d(&ctrl_uv);
+            if sampled.len() >= 2 {
+                let pts: Vec<egui::Pos2> = sampled
+                    .into_iter()
+                    .map(|[x, y]| egui::pos2(x as f32, y as f32))
+                    .collect();
+                painter.add(egui::Shape::line(
+                    pts,
+                    egui::Stroke::new(2.0, egui::Color32::from_rgb(56, 189, 248)),
+                ));
+            }
+            for (idx, &p) in self.draft_spline_screen.iter().enumerate() {
+                let col = if idx == 0 {
+                    egui::Color32::from_rgb(251, 191, 36)
+                } else {
+                    egui::Color32::from_rgb(56, 189, 248)
+                };
+                painter.circle_filled(p, if idx == 0 { 4.0 } else { 3.0 }, col);
+            }
+        }
+
         if let Some(pos) = pointer_pos
             && rect.contains(pos)
         {
             let nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
             let ny = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0) as f64;
-            if !(nx >= 0.5 && ny >= 0.5) && self.tool != ToolMode::Crosshair {
+            if !(nx >= 0.5 && ny >= 0.5)
+                && self.tool != ToolMode::Crosshair
+                && self.tool != ToolMode::Spline
+            {
                 let radius_px = self.compute_ring_radius_px(rect.size(), nx, ny);
                 let stroke_col = match self.tool {
                     ToolMode::Eraser => egui::Color32::from_rgb(248, 113, 113),
                     ToolMode::Deform => egui::Color32::from_rgb(192, 132, 252),
                     ToolMode::Brush => egui::Color32::from_rgb(251, 191, 36),
-                    ToolMode::Crosshair => egui::Color32::TRANSPARENT,
+                    ToolMode::Crosshair | ToolMode::Spline => egui::Color32::TRANSPARENT,
                 };
                 painter.circle_stroke(pos, radius_px, egui::Stroke::new(1.5, stroke_col));
             }

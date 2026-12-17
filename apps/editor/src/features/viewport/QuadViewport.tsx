@@ -1,6 +1,6 @@
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type { EditCommand, PlaneFrame, SlicePlane } from "@medcontour/protocol";
-import { useViewportSurface, type WorkbenchController } from "../../framework";
+import { useViewportSurface, useWindowKeyDown, type WorkbenchController } from "../../framework";
 import styles from "./QuadViewport.module.css";
 
 interface QuadViewportProps {
@@ -13,6 +13,79 @@ interface CursorRing {
   y: number;
   radiusPx: number;
   kind: "brush" | "eraser" | "deform";
+}
+
+function sampleCatmullRomScreen(pts: [number, number][], closed: boolean): [number, number][] {
+  const n = pts.length;
+  if (n <= 1) return pts;
+  if (n === 2 && !closed) return pts;
+
+  const dist2 = (a: [number, number], b: [number, number]) =>
+    Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const evalSpan = (
+    p0: [number, number],
+    p1: [number, number],
+    p2: [number, number],
+    p3: [number, number],
+    u01: number
+  ): [number, number] => {
+    const t0 = 0;
+    const t1 = t0 + Math.max(1e-4, Math.sqrt(dist2(p0, p1)));
+    const t2 = t1 + Math.max(1e-4, Math.sqrt(dist2(p1, p2)));
+    const t3 = t2 + Math.max(1e-4, Math.sqrt(dist2(p2, p3)));
+    const t = t1 + u01 * (t2 - t1);
+    const lerp = (
+      a: [number, number],
+      b: [number, number],
+      ta: number,
+      tb: number
+    ): [number, number] => {
+      const denom = tb - ta;
+      if (Math.abs(denom) < 1e-9) return a;
+      const wa = (tb - t) / denom;
+      const wb = (t - ta) / denom;
+      return [a[0] * wa + b[0] * wb, a[1] * wa + b[1] * wb];
+    };
+    const a1 = lerp(p0, p1, t0, t1);
+    const a2 = lerp(p1, p2, t1, t2);
+    const a3 = lerp(p2, p3, t2, t3);
+    const b1 = lerp(a1, a2, t0, t2);
+    const b2 = lerp(a2, a3, t1, t3);
+    return lerp(b1, b2, t1, t2);
+  };
+
+  const out: [number, number][] = [];
+  if (closed && n >= 3) {
+    for (let i = 0; i < n; i++) {
+      const p0 = pts[(i + n - 1) % n];
+      const p1 = pts[i];
+      const p2 = pts[(i + 1) % n];
+      const p3 = pts[(i + 2) % n];
+      const steps = Math.min(18, Math.max(4, Math.ceil(dist2(p1, p2) / 6)));
+      for (let s = 0; s < steps; s++) {
+        out.push(evalSpan(p0, p1, p2, p3, s / steps));
+      }
+    }
+    return out;
+  }
+
+  const pStart: [number, number] = [2 * pts[0][0] - pts[1][0], 2 * pts[0][1] - pts[1][1]];
+  const pEnd: [number, number] = [
+    2 * pts[n - 1][0] - pts[n - 2][0],
+    2 * pts[n - 1][1] - pts[n - 2][1],
+  ];
+  for (let i = 0; i < n - 1; i++) {
+    const p0 = i === 0 ? pStart : pts[i - 1];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = i + 2 >= n ? pEnd : pts[i + 2];
+    const steps = Math.min(18, Math.max(4, Math.ceil(dist2(p1, p2) / 6)));
+    const endS = i + 2 === n ? steps : steps - 1;
+    for (let s = 0; s <= endS; s++) {
+      out.push(evalSpan(p0, p1, p2, p3, s / steps));
+    }
+  }
+  return out;
 }
 
 export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
@@ -50,11 +123,34 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
 
   const [draftPointsLps, setDraftPointsLps] = useState<[number, number, number][]>([]);
   const [draftScreenPts, setDraftScreenPts] = useState<[number, number][]>([]);
+  const [draftPlane, setDraftPlane] = useState<SlicePlane | null>(null);
   const [draftSlice, setDraftSlice] = useState<number | null>(null);
   const [draftObliqueFrame, setDraftObliqueFrame] = useState<PlaneFrame | null>(null);
+  const [draftPaneId, setDraftPaneId] = useState<string | null>(null);
+  const [hoverScreenPt, setHoverScreenPt] = useState<[number, number] | null>(null);
   const [cursorRing, setCursorRing] = useState<CursorRing | null>(null);
 
   useViewportSurface(workbench, wrapRef, canvasRef);
+
+  const clearDraftSpline = () => {
+    setDraftPointsLps([]);
+    setDraftScreenPts([]);
+    setDraftPlane(null);
+    setDraftSlice(null);
+    setDraftObliqueFrame(null);
+    setDraftPaneId(null);
+  };
+
+  const [prevTool, setPrevTool] = useState(tool);
+  if (prevTool !== tool) {
+    setPrevTool(tool);
+    if (tool !== "spline") {
+      clearDraftSpline();
+      setHoverScreenPt(null);
+    }
+  }
+
+  useWindowKeyDown("Escape", draftPointsLps.length > 0, clearDraftSpline);
 
   const toNorm = (e: React.MouseEvent | React.WheelEvent) => {
     const rect = canvasRef.current?.getBoundingClientRect();
@@ -118,28 +214,18 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
     });
   };
 
-  const commitDraftContour = () => {
-    if (selectedRoiId && draftPointsLps.length >= 3) {
-      if (draftObliqueFrame) {
-        onCommand({
-          type: "oblique_add_polygon",
-          roi_id: selectedRoiId,
-          frame: draftObliqueFrame,
-          points_lps: draftPointsLps,
-        });
-      } else if (draftSlice !== null) {
-        onCommand({
-          type: "add_contour_polygon",
-          roi_id: selectedRoiId,
-          slice_index: draftSlice,
-          points_lps: draftPointsLps,
-        });
-      }
+  const commitDraftSpline = () => {
+    if (selectedRoiId && draftPointsLps.length >= 2 && draftPlane && draftSlice !== null) {
+      onCommand({
+        type: "apply_spline",
+        roi_id: selectedRoiId,
+        frame: draftObliqueFrame,
+        plane: draftPlane,
+        slice_index: draftSlice,
+        control_points_lps: draftPointsLps,
+      });
     }
-    setDraftPointsLps([]);
-    setDraftScreenPts([]);
-    setDraftSlice(null);
-    setDraftObliqueFrame(null);
+    clearDraftSpline();
   };
 
   const applyToolAt = async (nx: number, ny: number, isClick: boolean, sx: number, sy: number) => {
@@ -218,17 +304,20 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
         radius_mm: brushRadius,
         erase: tool === "eraser",
       });
-    } else if (tool === "contour_draw" && isClick) {
-      if (pick.is_oblique && pick.oblique_frame) {
-        const pointLps = pick.lps;
-        setDraftObliqueFrame(pick.oblique_frame);
-        setDraftSlice(null);
-        setDraftPointsLps((prev) => [...prev, pointLps]);
-        setDraftScreenPts((prev) => [...prev, [sx, sy]]);
-      } else if (pick.plane === "axial") {
-        const pointLps = pick.lps;
-        setDraftObliqueFrame(null);
+    } else if (tool === "spline" && isClick) {
+      const paneKey = pick.is_oblique
+        ? `ob_${pick.oblique_frame?.origin_lps.map((v) => v.toFixed(2)).join(",") ?? ""}`
+        : `${pick.plane}_${pick.slice_index}`;
+      const pointLps = pick.lps;
+      const nextOblique = pick.is_oblique && pick.oblique_frame ? pick.oblique_frame : null;
+      if (draftPaneId !== paneKey) {
+        setDraftPaneId(paneKey);
+        setDraftObliqueFrame(nextOblique);
+        setDraftPlane(pick.plane);
         setDraftSlice(pick.slice_index);
+        setDraftPointsLps([pointLps]);
+        setDraftScreenPts([[sx, sy]]);
+      } else {
         setDraftPointsLps((prev) => [...prev, pointLps]);
         setDraftScreenPts((prev) => [...prev, [sx, sy]]);
       }
@@ -300,7 +389,7 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
       });
     } else if (
       pending.mode === "left_mpr" &&
-      tool !== "contour_draw" &&
+      tool !== "spline" &&
       tool !== "sculpt_push" &&
       tool !== "sculpt_pull"
     ) {
@@ -327,6 +416,11 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
     }
     pendingDragRef.current = null;
     if (e.button === 2) {
+      if (tool === "spline" && draftPointsLps.length > 0) {
+        e.preventDefault();
+        commitDraftSpline();
+        return;
+      }
       draggingRef.current = {
         mode: "right_wl",
         lastX: e.clientX,
@@ -365,6 +459,11 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
   const handleMouseMove = (e: React.MouseEvent) => {
     const { nx, ny, sx, sy, width, height } = toNorm(e);
     updateCursorRing(nx, ny, sx, sy, width, height);
+    if (tool === "spline" && !(nx >= 0.5 && ny >= 0.5)) {
+      setHoverScreenPt([sx, sy]);
+    } else if (hoverScreenPt !== null) {
+      setHoverScreenPt(null);
+    }
 
     const d = draggingRef.current;
     if (!d.mode || !session) return;
@@ -375,7 +474,7 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
 
     if (
       d.mode === "left_mpr" &&
-      (tool === "contour_draw" || tool === "sculpt_push" || tool === "sculpt_pull")
+      (tool === "spline" || tool === "sculpt_push" || tool === "sculpt_pull")
     ) {
       return;
     }
@@ -467,6 +566,12 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
     ? `OBLIQUE TX=${Math.round(vs.oblique_tilt_x_deg)}° TY=${Math.round(vs.oblique_tilt_y_deg)}° OFF=${Math.round(vs.oblique_offset_mm)}mm`
     : `AXIAL K=${ch[2]}`;
 
+  const splinePreviewPts = useMemo(() => {
+    if (tool !== "spline" || draftScreenPts.length === 0) return [];
+    const pts = hoverScreenPt ? [...draftScreenPts, hoverScreenPt] : draftScreenPts;
+    return sampleCatmullRomScreen(pts, false);
+  }, [tool, draftScreenPts, hoverScreenPt]);
+
   return (
     <div ref={wrapRef} className={styles.wrap} onContextMenu={(e) => e.preventDefault()}>
       <canvas
@@ -478,9 +583,7 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
         onMouseLeave={() => {
           handleMouseUp();
           setCursorRing(null);
-        }}
-        onDoubleClick={() => {
-          if (tool === "contour_draw") commitDraftContour();
+          setHoverScreenPt(null);
         }}
         onWheel={handleWheel}
       />
@@ -488,7 +591,9 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
       <div className={`${styles.badge} ${styles.tl}`}>{tlLabel}</div>
       <div className={`${styles.badge} ${styles.tr}`}>CORONAL J={ch[1]}</div>
       <div className={`${styles.badge} ${styles.bl}`}>SAGITTAL I={ch[0]}</div>
-      <div className={`${styles.badge} ${styles.br}`}>3D SURFACE NETS</div>
+      <div className={`${styles.badge} ${styles.br}`}>
+        {vs?.show_sdf_debug ? "3D SDF DEBUG + DUAL CONTOURING" : "3D DUAL CONTOURING"}
+      </div>
 
       {(draftScreenPts.length > 0 || cursorRing) && (
         <svg
@@ -502,14 +607,36 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
         >
           {draftScreenPts.length > 0 && (
             <>
-              <polyline
-                fill="none"
-                stroke="#fbbf24"
-                strokeWidth={2}
-                points={draftScreenPts.map(([x, y]) => `${x},${y}`).join(" ")}
-              />
+              {splinePreviewPts.length >= 2 && (
+                <polyline
+                  fill="none"
+                  stroke="#38bdf8"
+                  strokeWidth={2}
+                  points={splinePreviewPts.map(([x, y]) => `${x},${y}`).join(" ")}
+                />
+              )}
+              {draftScreenPts.length >= 3 && hoverScreenPt && (
+                <line
+                  x1={hoverScreenPt[0]}
+                  y1={hoverScreenPt[1]}
+                  x2={draftScreenPts[0][0]}
+                  y2={draftScreenPts[0][1]}
+                  stroke="#38bdf8"
+                  strokeOpacity={0.45}
+                  strokeWidth={1.25}
+                  strokeDasharray="4 4"
+                />
+              )}
               {draftScreenPts.map(([x, y], i) => (
-                <circle key={i} cx={x} cy={y} r={3} fill="#fbbf24" />
+                <circle
+                  key={i}
+                  cx={x}
+                  cy={y}
+                  r={i === 0 ? 4 : 3}
+                  fill={i === 0 ? "#fbbf24" : "#38bdf8"}
+                  stroke="#0f172a"
+                  strokeWidth={1}
+                />
               ))}
             </>
           )}
@@ -539,27 +666,31 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
         </svg>
       )}
 
-      {tool === "contour_draw" && (
+      {tool === "spline" && (
         <div className={styles.contourHint}>
           <span>
-            Click {vs?.oblique_enabled ? "Oblique" : "Axial"} slice to place contour points (
-            {draftPointsLps.length} pts)
+            Spline: Left-click points · Right-click to finish (create / add / slice-through) [
+            {draftPointsLps.length} pts]
           </span>
-          {draftPointsLps.length >= 3 && (
-            <button className="btn btn-active" onClick={commitDraftContour}>
-              Commit Polygon
-            </button>
-          )}
           {draftPointsLps.length > 0 && (
             <button
               className="btn"
               onClick={() => {
-                setDraftPointsLps([]);
-                setDraftScreenPts([]);
-                setDraftObliqueFrame(null);
+                setDraftPointsLps((prev) => prev.slice(0, -1));
+                setDraftScreenPts((prev) => prev.slice(0, -1));
               }}
             >
-              Clear
+              Undo Pt
+            </button>
+          )}
+          {draftPointsLps.length >= 2 && (
+            <button className="btn btn-active" onClick={commitDraftSpline}>
+              Finish Spline
+            </button>
+          )}
+          {draftPointsLps.length > 0 && (
+            <button className="btn" onClick={clearDraftSpline}>
+              Cancel
             </button>
           )}
         </div>
