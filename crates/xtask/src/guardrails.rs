@@ -45,6 +45,7 @@ const ALLOWED_MARKDOWN: &[&str] = &[
     "AGENTS.md",
     "README.md",
     "docs/BACKEND_DESIGN.md",
+    "docs/REDESIGN_HANDOVER.md",
     "docs/WORKBENCH_DESIGN.md",
 ];
 
