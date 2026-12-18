@@ -33,6 +33,8 @@ export {
   type EditorLaunchParams,
 } from "./launch.ts";
 
+export { compactPendingReplayCommands } from "./replayCompact.ts";
+
 export {
   ijkToLpsAxisAligned,
   lpsToIjkAxisAligned,

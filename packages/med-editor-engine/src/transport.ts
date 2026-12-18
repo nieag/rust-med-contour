@@ -7,6 +7,10 @@ export interface EngineTransport {
   resize(width: number, height: number): void;
   render(): Promise<void>;
   dispatch(command: EditCommand): Promise<SessionSummary>;
+  dispatchBatch(
+    commands: readonly EditCommand[],
+    onProgress?: (done: number, total: number) => void
+  ): Promise<SessionSummary | null>;
   getState(): Promise<SessionSummary>;
   screenToLps(normX: number, normY: number): Promise<PickResult>;
   loadNiftiBytes(bytes: Uint8Array): Promise<SessionSummary>;

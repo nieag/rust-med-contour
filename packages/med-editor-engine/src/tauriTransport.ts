@@ -64,6 +64,20 @@ export class TauriTransport implements EngineTransport {
     return state;
   }
 
+  async dispatchBatch(
+    commands: readonly EditCommand[],
+    onProgress?: (done: number, total: number) => void
+  ): Promise<SessionSummary | null> {
+    if (commands.length === 0) return null;
+    let lastState: SessionSummary | null = null;
+    for (let i = 0; i < commands.length; i += 1) {
+      lastState = await invoke<SessionSummary>("dispatch_command", { command: commands[i] });
+      onProgress?.(i + 1, commands.length);
+    }
+    await this.render();
+    return lastState;
+  }
+
   async getState(): Promise<SessionSummary> {
     return invoke<SessionSummary>("get_state");
   }

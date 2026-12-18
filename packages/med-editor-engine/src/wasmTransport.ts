@@ -49,6 +49,29 @@ export class WasmTransport implements EngineTransport {
     return JSON.parse(json) as SessionSummary;
   }
 
+  async dispatchBatch(
+    commands: readonly EditCommand[],
+    onProgress?: (done: number, total: number) => void
+  ): Promise<SessionSummary | null> {
+    if (commands.length === 0) return null;
+    if (!this.wb && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.wb) throw new Error("WASM workbench not initialized");
+    let lastJson: string | null = null;
+    let sliceStart = performance.now();
+    for (let i = 0; i < commands.length; i += 1) {
+      lastJson = this.wb.dispatch(JSON.stringify(commands[i]));
+      if (i + 1 < commands.length && performance.now() - sliceStart >= 12) {
+        onProgress?.(i + 1, commands.length);
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        sliceStart = performance.now();
+      }
+    }
+    this.wb.render();
+    return lastJson ? (JSON.parse(lastJson) as SessionSummary) : null;
+  }
+
   async getState(): Promise<SessionSummary> {
     if (!this.wb) throw new Error("WASM workbench not initialized");
     return JSON.parse(this.wb.get_state_json()) as SessionSummary;

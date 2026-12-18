@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  compactPendingReplayCommands,
   ijkToLpsAxisAligned,
   lpsToIjkAxisAligned,
   type CollabCursor,
@@ -148,6 +149,32 @@ export function useCollab(
       });
   }, []);
 
+  const enqueueRemoteBatch = useCallback((rawCommands: readonly unknown[]) => {
+    const compacted = compactPendingReplayCommands(rawCommands as EditCommand[]);
+    if (compacted.length === 0) return;
+    queueRef.current = queueRef.current
+      .then(async () => {
+        if (compacted.length > 1) {
+          workbenchRef.current.setStatusMsg(`Syncing live room (0/${compacted.length})...`);
+        }
+        const next = await workbenchRef.current.transport.dispatchBatch(
+          compacted,
+          (done, total) => {
+            workbenchRef.current.setStatusMsg(`Syncing live room (${done}/${total})...`);
+          }
+        );
+        if (next) {
+          workbenchRef.current.syncSelection(next);
+        }
+        if (compacted.length > 1) {
+          workbenchRef.current.setStatusMsg(null);
+        }
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : String(err));
+      });
+  }, []);
+
   useEffect(() => {
     if (!vault.connected || !liveEnabled || !activeCaseId.trim()) {
       setLiveConnected(false);
@@ -188,11 +215,11 @@ export function useCollab(
               setSeq(msg.seq);
               setPeers(msg.peers);
               syncFollowFromPeers(msg.peers);
-              for (const pending of msg.pending_commands) {
-                if (pending.client_id !== selfIdRef.current) {
-                  enqueueRemoteCommand(pending.command);
-                }
-              }
+              enqueueRemoteBatch(
+                msg.pending_commands
+                  .filter((pending) => pending.client_id !== selfIdRef.current)
+                  .map((pending) => pending.command)
+              );
               break;
             case "command_applied":
               setSeq(msg.seq);
@@ -260,6 +287,7 @@ export function useCollab(
   }, [
     activeCaseId,
     activeCommitId,
+    enqueueRemoteBatch,
     enqueueRemoteCommand,
     liveEnabled,
     syncFollowFromPeers,

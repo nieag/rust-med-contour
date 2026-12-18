@@ -138,6 +138,9 @@ impl RoomHub {
             return;
         };
         room.seq += 1;
+        if command.get("type").and_then(|v| v.as_str()) == Some("load_phantom") {
+            room.pending_commands.clear();
+        }
         let timestamp_ms = unix_now_ms();
         let pending = PendingCommand {
             seq: room.seq,
@@ -281,4 +284,83 @@ fn unix_now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_phantom_compacts_prior_pending_commands() {
+        let hub = RoomHub::new();
+        let Ok(case_id) = CaseId::new("pelvis-demo") else {
+            panic!("invalid CaseId");
+        };
+        let Ok(actor) = ActorId::new("tester") else {
+            panic!("invalid ActorId");
+        };
+        let peer = PeerPresence {
+            client_id: "c_1".to_string(),
+            actor: actor.clone(),
+            color: "#2dd4bf".to_string(),
+            active_roi_id: None,
+            cursor: None,
+            spatial: None,
+        };
+        let _ = hub.join_room(&case_id, None, peer);
+
+        hub.apply_command(
+            &case_id,
+            "c_1",
+            &actor,
+            serde_json::json!({ "type": "set_crosshair", "ijk": [10, 20, 30] }),
+        );
+        hub.apply_command(
+            &case_id,
+            "c_1",
+            &actor,
+            serde_json::json!({ "type": "undo" }),
+        );
+        hub.apply_command(
+            &case_id,
+            "c_1",
+            &actor,
+            serde_json::json!({ "type": "load_phantom", "kind": "Pelvis" }),
+        );
+        hub.apply_command(
+            &case_id,
+            "c_1",
+            &actor,
+            serde_json::json!({ "type": "redo" }),
+        );
+
+        let peer2 = PeerPresence {
+            client_id: "c_2".to_string(),
+            actor,
+            color: "#f59e0b".to_string(),
+            active_roi_id: None,
+            cursor: None,
+            spatial: None,
+        };
+        let (state, _rx) = hub.join_room(&case_id, None, peer2);
+        if let ServerWsMessage::RoomState {
+            pending_commands,
+            seq,
+            ..
+        } = state
+        {
+            assert_eq!(seq, 4);
+            assert_eq!(pending_commands.len(), 2);
+            assert_eq!(
+                pending_commands[0].command.get("type").and_then(|v| v.as_str()),
+                Some("load_phantom")
+            );
+            assert_eq!(
+                pending_commands[1].command.get("type").and_then(|v| v.as_str()),
+                Some("redo")
+            );
+        } else {
+            panic!("expected RoomState");
+        }
+    }
 }
