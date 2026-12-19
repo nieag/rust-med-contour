@@ -24,6 +24,11 @@ enum SdfStep {
         next: [f64; 3],
         radius: f64,
     },
+    Deform {
+        center: [f64; 3],
+        radius: f64,
+        delta: [f64; 3],
+    },
     Sculpt {
         center: [f64; 3],
         radius: f64,
@@ -76,6 +81,16 @@ fn sdf_step_strategy() -> impl Strategy<Value = SdfStep> {
             5.0f64..11.0,
         )
             .prop_map(|(prev, next, radius)| SdfStep::Nudge { prev, next, radius }),
+        (
+            prop::array::uniform3(-10.0f64..10.0),
+            5.0f64..11.0,
+            prop::array::uniform3(-3.0f64..3.0),
+        )
+            .prop_map(|(center, radius, delta)| SdfStep::Deform {
+                center,
+                radius,
+                delta,
+            }),
         (
             prop::array::uniform3(-10.0f64..10.0),
             5.0f64..10.0,
@@ -183,6 +198,11 @@ proptest! {
                     SdfStep::Nudge { prev, next, radius } => {
                         roi.apply_nudge_3d(prev, next, radius, None)
                     }
+                    SdfStep::Deform {
+                        center,
+                        radius,
+                        delta,
+                    } => roi.apply_deform_3d(center, radius, delta),
                     SdfStep::Sculpt { center, radius, disp } => {
                         roi.apply_sculpt_3d(center, radius, disp)
                     }

@@ -307,6 +307,26 @@ pub fn run_perf_suite(out_dir: &Path) -> Result<PerfReport> {
             18.0,
             timing_enforced,
         ));
+
+        let mut deform_times = Vec::with_capacity(30);
+        for i in 0..30 {
+            let x = 18.0 + i as f64 * 0.2;
+            let t0 = Instant::now();
+            session.dispatch(EditCommand::Deform3D {
+                roi_id: RoiId(1),
+                center_lps: [x, -4.0, -14.0],
+                radius_mm: 10.0,
+                delta_lps: [0.4, 0.2, 0.0],
+            })?;
+            deform_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        benchmarks.push(summarize_samples(
+            "deform_3d_sdf_drag",
+            deform_times,
+            8.0,
+            18.0,
+            timing_enforced,
+        ));
     }
 
     {

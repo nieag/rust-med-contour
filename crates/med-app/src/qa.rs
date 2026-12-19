@@ -656,6 +656,12 @@ pub fn run_visual_qa(out_dir: &Path) -> Result<QaReport> {
             radius_mm: 11.0,
             displacement_mm: 3.0,
         })?;
+        session.dispatch(EditCommand::Deform3D {
+            roi_id: RoiId(1),
+            center_lps: [0.0, -19.0, -14.0],
+            radius_mm: 10.0,
+            delta_lps: [0.0, -4.0, 0.0],
+        })?;
         session.dispatch(EditCommand::FinishStroke { roi_id: RoiId(1) })?;
         let post_edit_vol = session
             .rois
@@ -685,7 +691,7 @@ pub fn run_visual_qa(out_dir: &Path) -> Result<QaReport> {
             },
             10,
             10,
-            "1. NUDGE3D + SCULPT3D + BRICK DEBUG",
+            "1. NUDGE + DEFORM + SCULPT DEBUG",
             sub_style,
         );
 

@@ -17,6 +17,11 @@ enum SessionOp {
         center: [f64; 3],
         radius: f64,
     },
+    Deform {
+        center: [f64; 3],
+        radius: f64,
+        delta: [f64; 3],
+    },
     Sculpt {
         center: [f64; 3],
         radius: f64,
@@ -49,6 +54,16 @@ fn session_op_strategy() -> impl Strategy<Value = SessionOp> {
                 prev,
                 center,
                 radius,
+            }),
+        (
+            prop::array::uniform3(-10.0f64..10.0),
+            5.0f64..11.0,
+            prop::array::uniform3(-3.0f64..3.0),
+        )
+            .prop_map(|(center, radius, delta)| SessionOp::Deform {
+                center,
+                radius,
+                delta,
             }),
         (
             prop::array::uniform3(-10.0f64..10.0),
@@ -111,6 +126,16 @@ proptest! {
                         prev_lps: prev,
                         radius_mm: radius,
                         erase_override: None,
+                    },
+                    SessionOp::Deform {
+                        center,
+                        radius,
+                        delta,
+                    } => EditCommand::Deform3D {
+                        roi_id: target_id,
+                        center_lps: center,
+                        radius_mm: radius,
+                        delta_lps: delta,
                     },
                     SessionOp::Sculpt {
                         center,

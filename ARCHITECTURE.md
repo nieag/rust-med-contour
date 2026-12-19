@@ -10,15 +10,15 @@ Lower layers MUST NOT depend on higher or sibling layers:
 - **L1 `med-roi`**: Canonical `SparseSdfGrid` (`8x8x8` interior + 1-voxel ghost apron `10x10x10` bricks in `HashMap<BrickKey, TileEntry>`, restriction/same-level/prolongation apron sync, upwind Godunov redistancing, lazy per-brick Dual Contouring `ensure_surface_mesh`, direct 2D Marching Squares `slice_on_plane_frame`, direct RGBA fill rasterization, brush/polygon/spline/nudge/sculpt/margin/boolean/curvature-smooth/prune-and-coarsen) and `RoiSet` (`RoiKind::Sdf | RoiKind::MeshNative`). Quarantined boundary DTOs (`VoxelMask`, `ContourSet`, `ContourPolygon`) live strictly here and in `med-io` for import/export conversion.
 - **L2 `med-io`**: Analytic SDF synthetic phantoms (`Pelvis`, `Thorax`, `Calibration`), NIfTI-1 (`.nii` / `.nii.gz`), DICOM CT series, and boundary DICOM `RTSTRUCT` converters (`from_contours` / `export_to_contours`).
 - **L3 `med-render`**: Headless & native/WASM `wgpu` rendering pipeline (`MprPass`, `MeshPass`, `ViewportRenderer`). Samples SDF directly on Axial/Coronal/Sagittal/Oblique planes (zero 3D meshing in 2D drag loops) with live `margin_preview_mm` iso-contours (`phi = d`), and triggers `roi.ensure_mesh()` lazily only when rendering 3D.
-- **L4 `med-app`**: `WorkspaceSession`, serializable `EditCommand` dispatcher (`24` commands), undo/redo history (stripping transient mesh caches from snapshots, skipping snapshots on `FinishStroke`), headless GPU Visual QA suite (`qa.rs`), and latency/invariant suite (`perf.rs`).
+- **L4 `med-app`**: `WorkspaceSession`, serializable `EditCommand` dispatcher (`25` commands), undo/redo history (stripping transient mesh caches from snapshots, skipping snapshots on `FinishStroke`), headless GPU Visual QA suite (`qa.rs`), and latency/invariant suite (`perf.rs`).
 - **L5 `med-mcp` / `med-wasm`**: Stdio JSON-RPC 2.0 MCP tool server (`med-mcp`) and browser WebGPU/WebGL2 `wasm-bindgen` canvas host (`med-wasm`).
 - **L6 `med-cli`**: CLI entry point (`qa`, `perf`, `render`, `inspect`, `batch`, `mcp`).
 - **Desktop Apps (`apps/desktop/src-tauri`, `apps/egui`)**: Standalone desktop hosts embedding `med-app` + `med-render`.
 
 ## 2. Live Editing & Mesh Lifecycle
 
-1. **Per Drag Frame (`Brush2D`, `ObliqueBrush`, `Nudge3D`, `Sculpt3D`):**
-   - Refine touched 2:1 balanced octree bricks to tool scale, stamp/nudge/sculpt in `8x8x8` interiors, sync `10x10x10` ghost aprons (restriction -> same-level -> prolongation), and run local upwind Godunov redistancing.
+1. **Per Drag Frame (`Brush2D`, `ObliqueBrush`, `Nudge3D`, `Deform3D`, `Sculpt3D`):**
+   - Refine touched 2:1 balanced octree bricks to tool scale, stamp/nudge/warp/sculpt in `8x8x8` interiors, sync `10x10x10` ghost aprons (restriction -> same-level -> prolongation), and run local upwind Godunov redistancing.
    - Bumps `generation` and invalidates lazy 3D mesh caches (`is_mesh_fresh() == false`) **without** running 3D Dual Contouring in the interactive drag loop.
 2. **2D MPR & Oblique Rendering (`MprPass`):**
    - Slices `roi.slice_on_plane_frame(&plane_frame, 0.0)` and optional preview `margin_preview_mm` (`[-4, 4]` mm) plus direct SDF RGBA overlays (`rasterize_orthogonal_fill_rgba` / `rasterize_oblique_fill_rgba`) directly from bricks.

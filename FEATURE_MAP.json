@@ -13,10 +13,10 @@
       "qa_checks": ["pelvis_quad_sdf_and_mesh_native_render"]
     },
     "interactive_sdf_contouring": {
-      "summary": "Direct axial/coronal/sagittal/oblique SDF capsule brush, polygon/spline fitting, slice-lock vs 3D Z-falloff toggle, 3D nudge, and 3D normal sculpt with local Godunov redistancing",
+      "summary": "Direct axial/coronal/sagittal/oblique SDF capsule brush, polygon/spline fitting, slice-lock vs 3D Z-falloff toggle, 3D nudge, directional 3D warp deform, and 3D normal sculpt with local Godunov redistancing",
       "crates": ["med-core", "med-roi", "med-app"],
-      "commands": ["brush_2d", "oblique_brush", "add_polygon", "apply_spline", "nudge_3d", "sculpt_3d", "finish_stroke", "undo", "redo"],
-      "mcp_tools": ["brush_2d", "oblique_brush", "add_polygon", "apply_spline", "nudge_3d", "sculpt_3d", "finish_stroke", "undo", "redo"],
+      "commands": ["brush_2d", "oblique_brush", "add_polygon", "apply_spline", "nudge_3d", "deform_3d", "sculpt_3d", "finish_stroke", "undo", "redo"],
+      "mcp_tools": ["brush_2d", "oblique_brush", "add_polygon", "apply_spline", "nudge_3d", "deform_3d", "sculpt_3d", "finish_stroke", "undo", "redo"],
       "ui_files": [
         "apps/editor/src/features/viewport/QuadViewport.tsx",
         "apps/editor/src/features/tools/ToolPalette.tsx"

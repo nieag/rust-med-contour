@@ -295,6 +295,15 @@ impl WorkspaceSession {
                 let roi = self.rois.get_mut_or_err(*roi_id)?;
                 roi.apply_nudge_3d(*prev_lps, *center_lps, *radius_mm, *erase_override)?;
             }
+            EditCommand::Deform3D {
+                roi_id,
+                center_lps,
+                radius_mm,
+                delta_lps,
+            } => {
+                let roi = self.rois.get_mut_or_err(*roi_id)?;
+                roi.apply_deform_3d(*center_lps, *radius_mm, *delta_lps)?;
+            }
             EditCommand::Sculpt3D {
                 roi_id,
                 center_lps,

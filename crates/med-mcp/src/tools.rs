@@ -154,6 +154,20 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "deform_3d",
+            "description": "Apply smooth directional 3D SDF warp/deformation around center_lps along delta_lps.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "roi_id": { "type": "integer" },
+                    "center_lps": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "radius_mm": { "type": "number" },
+                    "delta_lps": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                },
+                "required": ["roi_id", "center_lps", "radius_mm", "delta_lps"]
+            }
+        },
+        {
             "name": "sculpt_3d",
             "description": "Apply a symmetric 3D normal displacement (+push / -pull) around center_lps in the canonical SDF.",
             "inputSchema": {

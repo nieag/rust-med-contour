@@ -18,6 +18,7 @@ enum ToolMode {
     Eraser,
     Spline,
     Deform,
+    Nudge,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -398,7 +399,7 @@ impl MedEguiApp {
                     slice_lock: self.slice_lock,
                 });
             }
-            ToolMode::Deform => {
+            ToolMode::Deform | ToolMode::Nudge => {
                 let ob_key = pick.oblique_frame.map(|f| {
                     [
                         (f.origin_lps[0] * 100.0).round() as i64,
@@ -424,13 +425,22 @@ impl MedEguiApp {
                     let dz = pick.lps[2] - prev[2];
                     if (dx * dx + dy * dy + dz * dz).sqrt() >= 0.2 {
                         self.drag.last_lps = Some(pick.lps);
-                        self.dispatch(EditCommand::Nudge3D {
-                            roi_id,
-                            center_lps: pick.lps,
-                            prev_lps: prev,
-                            radius_mm: self.brush_radius_mm,
-                            erase_override: None,
-                        });
+                        if self.tool == ToolMode::Deform {
+                            self.dispatch(EditCommand::Deform3D {
+                                roi_id,
+                                center_lps: prev,
+                                radius_mm: self.brush_radius_mm,
+                                delta_lps: [dx, dy, dz],
+                            });
+                        } else {
+                            self.dispatch(EditCommand::Nudge3D {
+                                roi_id,
+                                center_lps: pick.lps,
+                                prev_lps: prev,
+                                radius_mm: self.brush_radius_mm,
+                                erase_override: None,
+                            });
+                        }
                     }
                 } else {
                     self.drag.last_lps = Some(pick.lps);
@@ -612,7 +622,8 @@ impl MedEguiApp {
                     (ToolMode::Brush, "Brush (SDF)"),
                     (ToolMode::Eraser, "Eraser (SDF)"),
                     (ToolMode::Spline, "Smooth Spline"),
-                    (ToolMode::Deform, "Nudge 3D (SDF)"),
+                    (ToolMode::Deform, "Deform 3D (Warp)"),
+                    (ToolMode::Nudge, "Nudge 3D (Push)"),
                 ] {
                     ui.selectable_value(&mut self.tool, mode, label);
                 }
@@ -1009,7 +1020,7 @@ impl MedEguiApp {
                     if was_mpr_tool
                         && matches!(
                             self.tool,
-                            ToolMode::Brush | ToolMode::Eraser | ToolMode::Deform
+                            ToolMode::Brush | ToolMode::Eraser | ToolMode::Deform | ToolMode::Nudge
                         )
                         && let Some(roi_id) = self.selected_roi_id
                     {
@@ -1216,6 +1227,7 @@ impl MedEguiApp {
                 let stroke_col = match self.tool {
                     ToolMode::Eraser => egui::Color32::from_rgb(248, 113, 113),
                     ToolMode::Deform => egui::Color32::from_rgb(192, 132, 252),
+                    ToolMode::Nudge => egui::Color32::from_rgb(45, 212, 191),
                     ToolMode::Brush => egui::Color32::from_rgb(251, 191, 36),
                     ToolMode::Crosshair | ToolMode::Spline => egui::Color32::TRANSPARENT,
                 };

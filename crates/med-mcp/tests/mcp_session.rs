@@ -23,6 +23,7 @@ fn mcp_initialize_edit_and_render_returns_png() {
     assert!(tool_names.contains(&"brush_2d"));
     assert!(tool_names.contains(&"oblique_brush"));
     assert!(tool_names.contains(&"nudge_3d"));
+    assert!(tool_names.contains(&"deform_3d"));
     assert!(tool_names.contains(&"sculpt_3d"));
     assert!(tool_names.contains(&"finish_stroke"));
     assert!(tool_names.contains(&"set_margin_preview"));

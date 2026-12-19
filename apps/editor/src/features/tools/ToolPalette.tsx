@@ -19,7 +19,8 @@ const TOOLS: { id: ToolMode; label: string; hint: string }[] = [
   { id: "brush", label: "SDF Brush", hint: "SDF 2D/OBL" },
   { id: "eraser", label: "SDF Eraser", hint: "SDF 2D/OBL" },
   { id: "spline", label: "Smooth Spline", hint: "SDF SPLINE" },
-  { id: "deform", label: "Nudge 3D", hint: "SDF 3D" },
+  { id: "deform", label: "Deform 3D", hint: "SDF WARP" },
+  { id: "nudge", label: "Nudge 3D", hint: "SDF PUSH" },
   { id: "sculpt_push", label: "Sculpt +Push", hint: "SDF 3D" },
   { id: "sculpt_pull", label: "Sculpt -Pull", hint: "SDF 3D" },
 ];

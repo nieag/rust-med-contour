@@ -150,6 +150,13 @@ export type EditCommand =
       erase_override: boolean | null;
     }
   | {
+      type: "deform_3d";
+      roi_id: number;
+      center_lps: [number, number, number];
+      radius_mm: number;
+      delta_lps: [number, number, number];
+    }
+  | {
       type: "sculpt_3d";
       roi_id: number;
       center_lps: [number, number, number];
@@ -195,5 +202,6 @@ export type ToolMode =
   | "eraser"
   | "spline"
   | "deform"
+  | "nudge"
   | "sculpt_push"
   | "sculpt_pull";

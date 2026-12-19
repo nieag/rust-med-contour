@@ -34,6 +34,13 @@ test("serializes SDF-primary EditCommand variants", () => {
       erase_override: null,
     },
     {
+      type: "deform_3d",
+      roi_id: 1,
+      center_lps: [18, -4, -14],
+      radius_mm: 10,
+      delta_lps: [3, 0, 0],
+    },
+    {
       type: "sculpt_3d",
       roi_id: 1,
       center_lps: [2, 0, 0],
@@ -48,8 +55,9 @@ test("serializes SDF-primary EditCommand variants", () => {
   const roundtrip = JSON.parse(JSON.stringify(cmds)) as EditCommand[];
   assert.equal(roundtrip.length, cmds.length);
   assert.equal(roundtrip[1]?.type, "brush_2d");
-  assert.equal(roundtrip[4]?.type, "finish_stroke");
-  assert.equal(roundtrip[5]?.type, "set_margin_preview");
+  assert.equal(roundtrip[3]?.type, "deform_3d");
+  assert.equal(roundtrip[5]?.type, "finish_stroke");
+  assert.equal(roundtrip[6]?.type, "set_margin_preview");
 });
 
 test("RoiSummary tracks SDF bricks and lazy 3D mesh status", () => {

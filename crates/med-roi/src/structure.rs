@@ -438,6 +438,19 @@ impl RoiStructure {
         Ok(())
     }
 
+    /// Applies smooth directional 3D SDF warp/deformation around `center_lps` along `delta_lps`.
+    pub fn apply_deform_3d(
+        &mut self,
+        center_lps: [f64; 3],
+        radius_mm: f64,
+        delta_lps: [f64; 3],
+    ) -> Result<()> {
+        let grid = self.sdf_mut()?;
+        grid.apply_deform_3d(center_lps, radius_mm, delta_lps);
+        self.bump();
+        Ok(())
+    }
+
     /// Applies radial cosine displacement directly to narrow-band SDF values in 3D LPS space.
     pub fn apply_sculpt_3d(
         &mut self,

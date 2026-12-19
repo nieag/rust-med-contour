@@ -523,3 +523,66 @@ fn prostate_ellipsoid_contour_slice_and_rtstruct_volume_fidelity() -> med_core::
     );
     Ok(())
 }
+
+#[test]
+fn deform_3d_warps_sdf_directionally_and_preserves_closed_mesh() -> med_core::Result<()> {
+    let geom = sphere_geom()?;
+    let mut roi = RoiStructure::from_sdf(
+        RoiId(1),
+        RoiMetadata::new("Sphere24Deform", [192, 132, 252, 255], RtRoiType::Gtv),
+        SparseSdfGrid::from_analytic_sdf([-26.0, -26.0, -26.0], [26.0, 26.0, 26.0], sphere_24_sdf),
+    );
+    let base_vol = roi.metrics().volume_cc;
+    let frame_z0 = PlaneFrame::from_euler_deg(&geom, [0.0, 0.0, 0.0], 0.0, 0.0, 0.0);
+    let frame_z4 = frame_z0.offset_along_normal(4.0);
+
+    let x_bounds = |r: &RoiStructure, f: &PlaneFrame| -> (f64, f64) {
+        let loops = r.slice_on_plane_frame(f, 0.0);
+        let mut mn = f64::INFINITY;
+        let mut mx = f64::NEG_INFINITY;
+        for lp in loops {
+            for p in lp {
+                mn = mn.min(p[0]);
+                mx = mx.max(p[0]);
+            }
+        }
+        (mn, mx)
+    };
+    let (pre_min_x, pre_max_x) = x_bounds(&roi, &frame_z0);
+    let (_, pre_z4_max_x) = x_bounds(&roi, &frame_z4);
+
+    roi.apply_deform_3d([24.0, 0.0, 0.0], 12.0, [5.0, 0.0, 0.0])?;
+    assert!(!roi.is_mesh_fresh());
+
+    let (post_min_x, post_max_x) = x_bounds(&roi, &frame_z0);
+    let (_, post_z4_max_x) = x_bounds(&roi, &frame_z4);
+    let post_vol = roi.metrics().volume_cc;
+    assert!(
+        post_max_x > 27.5 && post_max_x > pre_max_x + 3.5,
+        "expected +X tip expansion: pre={pre_max_x:.2}, post={post_max_x:.2}"
+    );
+    assert!(
+        (post_min_x - pre_min_x).abs() < 0.3 && (post_min_x + 24.0).abs() < 0.3,
+        "expected opposite -X side preserved: pre={pre_min_x:.2}, post={post_min_x:.2}"
+    );
+    assert!(
+        post_z4_max_x > 24.5 && post_z4_max_x > pre_z4_max_x + 1.0,
+        "expected adjacent z=+4mm slice dome expansion: pre={pre_z4_max_x:.2}, post={post_z4_max_x:.2}"
+    );
+    assert!(
+        post_vol > base_vol,
+        "expected volume increase after outward deform: base={base_vol:.2}, post={post_vol:.2}"
+    );
+
+    roi.apply_deform_3d([29.0, 0.0, 0.0], 12.0, [-5.0, 0.0, 0.0])?;
+    let back_vol = roi.metrics().volume_cc;
+    assert!(
+        back_vol < post_vol,
+        "expected volume decrease after inward deform: post={post_vol:.2}, back={back_vol:.2}"
+    );
+
+    let _ = roi.finish_stroke();
+    let mesh = roi.ensure_mesh();
+    assert_closed_surface(mesh, "deform_3d_warped_sphere");
+    Ok(())
+}

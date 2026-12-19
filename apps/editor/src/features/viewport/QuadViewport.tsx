@@ -12,7 +12,7 @@ interface CursorRing {
   x: number;
   y: number;
   radiusPx: number;
-  kind: "brush" | "eraser" | "deform";
+  kind: "brush" | "eraser" | "deform" | "nudge";
 }
 
 function sampleCatmullRomScreen(pts: [number, number][], closed: boolean): [number, number][] {
@@ -178,7 +178,7 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
     if (
       !session ||
       (nx >= 0.5 && ny >= 0.5) ||
-      (tool !== "brush" && tool !== "eraser" && tool !== "deform")
+      (tool !== "brush" && tool !== "eraser" && tool !== "deform" && tool !== "nudge")
     ) {
       setCursorRing(null);
       return;
@@ -210,7 +210,14 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
       x: sx,
       y: sy,
       radiusPx: Math.max(3, brushRadius * pxPerMm),
-      kind: tool === "eraser" ? "eraser" : tool === "deform" ? "deform" : "brush",
+      kind:
+        tool === "eraser"
+          ? "eraser"
+          : tool === "deform"
+            ? "deform"
+            : tool === "nudge"
+              ? "nudge"
+              : "brush",
     });
   };
 
@@ -323,7 +330,7 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
         setDraftPointsLps((prev) => [...prev, pointLps]);
         setDraftScreenPts((prev) => [...prev, [sx, sy]]);
       }
-    } else if (tool === "deform") {
+    } else if (tool === "deform" || tool === "nudge") {
       const targetKey =
         pick.is_oblique && pick.oblique_frame
           ? `ob_${pick.oblique_frame.origin_lps.map((v) => v.toFixed(2)).join(",")}`
@@ -339,14 +346,24 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
         const dz = pick.lps[2] - prevLps[2];
         if (Math.hypot(dx, dy, dz) >= 0.2) {
           draggingRef.current.lastLps = pick.lps;
-          onCommand({
-            type: "nudge_3d",
-            roi_id: selectedRoiId,
-            center_lps: [pick.lps[0], pick.lps[1], pick.lps[2]],
-            prev_lps: [prevLps[0], prevLps[1], prevLps[2]],
-            radius_mm: brushRadius,
-            erase_override: null,
-          });
+          if (tool === "deform") {
+            onCommand({
+              type: "deform_3d",
+              roi_id: selectedRoiId,
+              center_lps: [prevLps[0], prevLps[1], prevLps[2]],
+              radius_mm: brushRadius,
+              delta_lps: [dx, dy, dz],
+            });
+          } else {
+            onCommand({
+              type: "nudge_3d",
+              roi_id: selectedRoiId,
+              center_lps: [pick.lps[0], pick.lps[1], pick.lps[2]],
+              prev_lps: [prevLps[0], prevLps[1], prevLps[2]],
+              radius_mm: brushRadius,
+              erase_override: null,
+            });
+          }
         }
       } else {
         draggingRef.current.lastLps = pick.lps;
@@ -518,7 +535,7 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
     if (
       wasMprTool &&
       selectedRoiId &&
-      (tool === "brush" || tool === "eraser" || tool === "deform")
+      (tool === "brush" || tool === "eraser" || tool === "deform" || tool === "nudge")
     ) {
       void flushPromise.then(() => {
         onCommand({ type: "finish_stroke", roi_id: selectedRoiId });
@@ -662,14 +679,18 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
                   ? "rgba(248, 113, 113, 0.10)"
                   : cursorRing.kind === "deform"
                     ? "rgba(192, 132, 252, 0.12)"
-                    : "rgba(251, 191, 36, 0.10)"
+                    : cursorRing.kind === "nudge"
+                      ? "rgba(45, 212, 191, 0.12)"
+                      : "rgba(251, 191, 36, 0.10)"
               }
               stroke={
                 cursorRing.kind === "eraser"
                   ? "#f87171"
                   : cursorRing.kind === "deform"
                     ? "#c084fc"
-                    : "#fbbf24"
+                    : cursorRing.kind === "nudge"
+                      ? "#2dd4bf"
+                      : "#fbbf24"
               }
               strokeWidth={1.5}
               strokeDasharray={cursorRing.kind === "eraser" ? "4 3" : undefined}

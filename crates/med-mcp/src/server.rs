@@ -254,6 +254,19 @@ impl McpServer {
                 })?;
                 text_result(&summary)
             }
+            "deform_3d" => {
+                let roi_id = parse_roi_id(args, "roi_id")?;
+                let center_lps: [f64; 3] = parse_field(args, "center_lps")?;
+                let radius_mm: f64 = parse_field(args, "radius_mm")?;
+                let delta_lps: [f64; 3] = parse_field(args, "delta_lps")?;
+                let summary = self.session.dispatch(EditCommand::Deform3D {
+                    roi_id,
+                    center_lps,
+                    radius_mm,
+                    delta_lps,
+                })?;
+                text_result(&summary)
+            }
             "sculpt_3d" => {
                 let roi_id = parse_roi_id(args, "roi_id")?;
                 let center_lps: [f64; 3] = parse_field(args, "center_lps")?;

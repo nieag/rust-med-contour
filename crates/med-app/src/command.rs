@@ -74,6 +74,13 @@ pub enum EditCommand {
         #[serde(default)]
         erase_override: Option<bool>,
     },
+    #[serde(rename = "deform_3d")]
+    Deform3D {
+        roi_id: RoiId,
+        center_lps: [f64; 3],
+        radius_mm: f64,
+        delta_lps: [f64; 3],
+    },
     #[serde(rename = "sculpt_3d")]
     Sculpt3D {
         roi_id: RoiId,
