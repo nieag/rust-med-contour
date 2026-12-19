@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from "react";
 import { createEngineTransport, type EngineTransport } from "@medcontour/editor-engine";
 import type { EditCommand, PickResult, SessionSummary, ToolMode } from "@medcontour/protocol";
-import { triggerFileDownload } from "@medcontour/vault-client";
+import { triggerFileDownload } from "./download";
 
 export interface WorkbenchController {
   transport: EngineTransport;
@@ -16,6 +16,8 @@ export interface WorkbenchController {
   setTool: (tool: ToolMode) => void;
   brushRadius: number;
   setBrushRadius: (r: number) => void;
+  sliceLock: boolean;
+  setSliceLock: (v: boolean) => void;
   statusMsg: string | null;
   setStatusMsg: (msg: string | null) => void;
   syncSelection: (next: SessionSummary) => void;
@@ -35,6 +37,7 @@ export function useWorkbench(): WorkbenchController {
   const [selectedRoiId, setSelectedRoiId] = useState<number | null>(1);
   const [tool, setTool] = useState<ToolMode>("crosshair");
   const [brushRadius, setBrushRadius] = useState(12);
+  const [sliceLock, setSliceLock] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   const syncSelection = useCallback((next: SessionSummary) => {
@@ -118,6 +121,8 @@ export function useWorkbench(): WorkbenchController {
     setTool,
     brushRadius,
     setBrushRadius,
+    sliceLock,
+    setSliceLock,
     statusMsg,
     setStatusMsg,
     syncSelection,

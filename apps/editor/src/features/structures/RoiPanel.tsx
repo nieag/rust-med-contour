@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { EditCommand, RepresentationKind, RoiSummary, RtRoiType } from "@medcontour/protocol";
+import type { EditCommand, RoiKind, RoiSummary, RtRoiType } from "@medcontour/protocol";
 import styles from "./RoiPanel.module.css";
 
 interface RoiPanelProps {
@@ -20,7 +20,7 @@ const PALETTE: [number, number, number, number][] = [
 export function RoiPanel({ rois, selectedId, onSelect, onCommand }: RoiPanelProps) {
   const [name, setName] = useState("New_PTV");
   const [rtType, setRtType] = useState<RtRoiType>("ptv");
-  const [backend, setBackend] = useState<RepresentationKind>("contour");
+  const [kind, setKind] = useState<RoiKind>("sdf");
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
@@ -32,7 +32,7 @@ export function RoiPanel({ rois, selectedId, onSelect, onCommand }: RoiPanelProp
       name: trimmed,
       color,
       rt_type: rtType,
-      backend,
+      kind,
     });
   };
 
@@ -55,12 +55,9 @@ export function RoiPanel({ rois, selectedId, onSelect, onCommand }: RoiPanelProp
               <option value="oar">OAR</option>
               <option value="other">Other</option>
             </select>
-            <select
-              value={backend}
-              onChange={(e) => setBackend(e.target.value as RepresentationKind)}
-            >
-              <option value="contour">Contour</option>
-              <option value="mesh">Mesh</option>
+            <select value={kind} onChange={(e) => setKind(e.target.value as RoiKind)}>
+              <option value="sdf">SDF (Canonical)</option>
+              <option value="mesh_native">Mesh Native</option>
             </select>
             <button className="btn btn-active" type="submit">
               + Add
@@ -75,6 +72,7 @@ export function RoiPanel({ rois, selectedId, onSelect, onCommand }: RoiPanelProp
           {rois.map((roi) => {
             const selected = roi.id === selectedId;
             const rgb = `rgb(${roi.color[0]}, ${roi.color[1]}, ${roi.color[2]})`;
+            const bricks = roi.metrics.narrow_band_bricks + roi.metrics.solid_inside_bricks;
             return (
               <div
                 key={roi.id}
@@ -100,38 +98,27 @@ export function RoiPanel({ rois, selectedId, onSelect, onCommand }: RoiPanelProp
                       {roi.name}
                     </span>
                   </div>
-                  <span className={`badge badge-${roi.authoritative}`}>{roi.authoritative}</span>
+                  <span className={`badge badge-${roi.kind}`}>
+                    {roi.kind === "sdf" ? "SDF" : "MESH"}
+                  </span>
                 </div>
 
                 <div className={styles.roiStats}>
                   <span>Vol: {roi.metrics.volume_cc.toFixed(2)} cc</span>
                   <span>Area: {roi.metrics.surface_area_cm2.toFixed(1)} cm²</span>
-                  <span>Slices: {roi.metrics.slice_count}</span>
+                  <span>Bricks: {bricks}</span>
                   <span>Tris: {roi.metrics.triangle_count}</span>
                 </div>
 
                 <div className="roi-header">
-                  <div
-                    className={styles.cachePills}
-                    title="Cache freshness (Voxel / Contour / Mesh)"
-                  >
+                  <div className={styles.cachePills} title="Lazy 3D Dual Contouring mesh status">
                     <span
-                      className={`cache-pill ${roi.cache_status.voxel_fresh ? "cache-pill-fresh" : ""}`}
+                      className={`cache-pill ${roi.mesh_fresh ? "cache-pill-fresh" : ""}`}
                     >
-                      V
-                    </span>
-                    <span
-                      className={`cache-pill ${roi.cache_status.contour_fresh ? "cache-pill-fresh" : ""}`}
-                    >
-                      C
-                    </span>
-                    <span
-                      className={`cache-pill ${roi.cache_status.mesh_fresh ? "cache-pill-fresh" : ""}`}
-                    >
-                      M
+                      {roi.mesh_fresh ? "3D Mesh: Fresh" : "3D Mesh: Lazy"}
                     </span>
                     <span style={{ color: "var(--muted)", marginLeft: 4 }}>
-                      g{roi.cache_status.generation}
+                      g{roi.generation}
                     </span>
                   </div>
                   <button

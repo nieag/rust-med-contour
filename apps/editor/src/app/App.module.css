@@ -26,28 +26,3 @@
   background: var(--panel);
   border-left: 1px solid var(--border);
 }
-
-.sidebarTabs {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  border-bottom: 1px solid var(--border);
-}
-
-.tabBtn {
-  background: transparent;
-  color: var(--muted);
-  border: none;
-  padding: 8px 6px;
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  cursor: pointer;
-  border-bottom: 2px solid transparent;
-}
-
-.tabBtnActive {
-  color: var(--accent);
-  border-bottom-color: var(--accent);
-  background: rgba(45, 212, 191, 0.06);
-}

@@ -89,7 +89,7 @@ function sampleCatmullRomScreen(pts: [number, number][], closed: boolean): [numb
 }
 
 export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
-  const { session, selectedRoiId, tool, brushRadius } = workbench;
+  const { session, selectedRoiId, tool, brushRadius, sliceLock } = workbench;
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const draggingRef = useRef<{
@@ -262,13 +262,14 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
         draggingRef.current.lastSlice = null;
         draggingRef.current.lastPlane = null;
         onCommand({
-          type: "oblique_contour_brush",
+          type: "oblique_brush",
           roi_id: selectedRoiId,
           frame: pick.oblique_frame,
           center_lps: pick.lps,
           prev_lps: prevLps,
           radius_mm: brushRadius,
           erase: tool === "eraser",
+          slice_lock: sliceLock,
         });
         return;
       }
@@ -295,7 +296,7 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
       draggingRef.current.lastObliqueKey = null;
 
       onCommand({
-        type: "contour_brush_2d",
+        type: "brush_2d",
         roi_id: selectedRoiId,
         plane: pick.plane,
         slice_index: pick.slice_index,
@@ -303,6 +304,7 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
         prev_lps: prevLps,
         radius_mm: brushRadius,
         erase: tool === "eraser",
+        slice_lock: sliceLock,
       });
     } else if (tool === "spline" && isClick) {
       const paneKey = pick.is_oblique
@@ -338,11 +340,12 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
         if (Math.hypot(dx, dy, dz) >= 0.2) {
           draggingRef.current.lastLps = pick.lps;
           onCommand({
-            type: "deform_mesh",
+            type: "nudge_3d",
             roi_id: selectedRoiId,
-            center_lps: [prevLps[0], prevLps[1], prevLps[2]],
+            center_lps: [pick.lps[0], pick.lps[1], pick.lps[2]],
+            prev_lps: [prevLps[0], prevLps[1], prevLps[2]],
             radius_mm: brushRadius,
-            delta_lps: [dx, dy, dz],
+            erase_override: null,
           });
         }
       } else {
@@ -350,12 +353,13 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
       }
     } else if ((tool === "sculpt_push" || tool === "sculpt_pull") && isClick) {
       onCommand({
-        type: "sculpt_mesh",
+        type: "sculpt_3d",
         roi_id: selectedRoiId,
         center_lps: [pick.lps[0], pick.lps[1], pick.lps[2]],
         radius_mm: brushRadius,
         displacement_mm: tool === "sculpt_push" ? 2.5 : -2.5,
       });
+      onCommand({ type: "finish_stroke", roi_id: selectedRoiId });
     }
   };
 
@@ -498,20 +502,28 @@ export function QuadViewport({ workbench, onCommand }: QuadViewportProps) {
   };
 
   const handleMouseUp = () => {
+    const wasMprTool = draggingRef.current.mode === "left_mpr";
     if (rafIdRef.current !== null) {
       window.cancelAnimationFrame(rafIdRef.current);
       rafIdRef.current = null;
     }
-    if (pendingDragRef.current?.mode === "left_mpr") {
-      void flushPendingDrag();
-    } else {
-      pendingDragRef.current = null;
-    }
+    const flushPromise =
+      pendingDragRef.current?.mode === "left_mpr" ? flushPendingDrag() : Promise.resolve();
+    pendingDragRef.current = null;
     draggingRef.current.mode = null;
     draggingRef.current.lastLps = null;
     draggingRef.current.lastSlice = null;
     draggingRef.current.lastPlane = null;
     draggingRef.current.lastObliqueKey = null;
+    if (
+      wasMprTool &&
+      selectedRoiId &&
+      (tool === "brush" || tool === "eraser" || tool === "deform")
+    ) {
+      void flushPromise.then(() => {
+        onCommand({ type: "finish_stroke", roi_id: selectedRoiId });
+      });
+    }
   };
 
   const handleWheel = (e: React.WheelEvent) => {

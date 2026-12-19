@@ -3,15 +3,13 @@
   "private": true,
   "workspaces": [
     "packages/*",
-    "apps/hub",
     "apps/editor"
   ],
   "scripts": {
-    "dev:hub": "npm --workspace=@medcontour/hub run dev",
+    "dev": "npm --workspace=@medcontour/editor run dev",
     "dev:editor": "npm --workspace=@medcontour/editor run dev",
-    "build:hub": "npm --workspace=@medcontour/hub run build",
     "build:editor": "npm --workspace=@medcontour/editor run build",
-    "build": "npm run build:hub && npm run build:editor",
+    "build": "npm run build:editor",
     "typecheck": "npm --workspaces --if-present run typecheck",
     "test": "npm --workspaces --if-present run test",
     "lint": "eslint ."

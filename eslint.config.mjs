@@ -157,26 +157,6 @@ export default tseslint.config(
     },
   },
   {
-    files: ["packages/med-vault-client/src/**/*.ts"],
-    rules: {
-      "no-restricted-imports": [
-        "error",
-        {
-          paths: [
-            { name: "react", message: "@medcontour/vault-client must remain React-free." },
-            { name: "react-dom", message: "@medcontour/vault-client must remain React-free." },
-          ],
-          patterns: [
-            {
-              group: ["@tauri-apps/*", "@medcontour/editor-engine", "@medcontour/ui", "**/wasm-pkg*"],
-              message: "@medcontour/vault-client cannot depend on UI or editor engine packages.",
-            },
-          ],
-        },
-      ],
-    },
-  },
-  {
     files: ["packages/med-editor-engine/src/**/*.ts"],
     rules: {
       "no-restricted-imports": [
@@ -188,8 +168,8 @@ export default tseslint.config(
           ],
           patterns: [
             {
-              group: ["@medcontour/vault-client", "@medcontour/ui"],
-              message: "@medcontour/editor-engine cannot depend on vault-client or UI packages.",
+              group: ["@medcontour/ui"],
+              message: "@medcontour/editor-engine cannot depend on UI packages.",
             },
           ],
         },
@@ -214,10 +194,9 @@ export default tseslint.config(
               group: [
                 "@tauri-apps/*",
                 "@medcontour/editor-engine",
-                "@medcontour/vault-client",
                 "**/wasm-pkg*",
               ],
-              message: "@medcontour/ui cannot depend on runtime transports or vault clients.",
+              message: "@medcontour/ui cannot depend on runtime transports.",
             },
           ],
         },
@@ -227,52 +206,6 @@ export default tseslint.config(
         {
           selector: "CallExpression[callee.name=/^(setTimeout|setInterval)$/]",
           message: "Timers are banned in @medcontour/ui.",
-        },
-      ],
-    },
-  },
-  {
-    files: ["apps/hub/src/**/*.{ts,tsx}"],
-    rules: {
-      "no-restricted-imports": [
-        "error",
-        {
-          patterns: [
-            {
-              group: ["@medcontour/editor-engine", "@tauri-apps/*", "**/wasm-pkg*"],
-              message: "apps/hub must stay decoupled from WASM, WebGPU, and Tauri editor runtimes.",
-            },
-          ],
-        },
-      ],
-    },
-  },
-  {
-    files: ["apps/hub/src/features/**/*.{ts,tsx}", "apps/hub/src/app/**/*.{ts,tsx}"],
-    rules: {
-      "no-restricted-imports": [
-        "error",
-        {
-          paths: [
-            {
-              name: "react",
-              importNames: ["useEffect", "useLayoutEffect"],
-              message: "Raw useEffect is banned in product UI. Encapsulate lifecycle plumbing in src/framework/.",
-            },
-          ],
-          patterns: [
-            {
-              group: ["@medcontour/editor-engine", "@tauri-apps/*", "**/wasm-pkg*"],
-              message: "apps/hub must stay decoupled from WASM, WebGPU, and Tauri editor runtimes.",
-            },
-          ],
-        },
-      ],
-      "no-restricted-syntax": [
-        "error",
-        {
-          selector: "CallExpression[callee.name=/^(setTimeout|setInterval)$/]",
-          message: "Timers are banned in product UI. Move lifecycle timers to src/framework/.",
         },
       ],
     },

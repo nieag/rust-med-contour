@@ -16,22 +16,20 @@ cargo test --workspace
 echo "==> 4. Building med-wasm (WebAssembly)..."
 wasm-pack build crates/med-wasm --target web --out-dir ../../packages/med-editor-engine/src/wasm-pkg
 
-echo "==> 5. Testing, linting, typechecking & building JS/TS monorepo (packages/*, apps/hub, apps/editor)..."
+echo "==> 5. Testing, linting, typechecking & building standalone JS/TS workspace (packages/*, apps/editor)..."
 npm run test
 npm run lint
 npm run typecheck
 npm run build
 
-echo "==> 6. Verifying Tauri 2.0 native backend (apps/desktop/src-tauri)..."
+echo "==> 6. Verifying Tauri 2.0 native backend & egui desktop host..."
 cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+cargo check --manifest-path apps/egui/Cargo.toml
 
 echo "==> 7. Running headless GPU Visual QA suite..."
 cargo run -p med-cli -- qa --out artifacts/qa
 
-echo "==> 8. Running Vault Provenance & Sync QA suite..."
-cargo run -p med-cli -- vault qa --out artifacts/vault_qa
-
-echo "==> 9. Running release-mode Performance Budgets & Cache Invariants..."
+echo "==> 8. Running release-mode Performance Budgets & Cache Invariants..."
 cargo run --release -p med-cli -- perf --out artifacts/perf
 
 echo "==> ALL CHECKS PASSED!"

@@ -6,12 +6,10 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
 use med_app::{EditCommand, WorkspaceSession, run_visual_qa};
-use med_core::{MedError, Result, SlicePlane};
+use med_core::{MedError, PlaneFrame, Result, SlicePlane};
 use med_io::PhantomKind;
 use med_render::{ViewportRenderer, ViewportTarget};
-use med_roi::{BooleanOp, RepresentationKind, RoiId, RtRoiType};
-use med_vault::{CommitInput, Vault, fetch_lock_to_dir};
-use med_vault_types::{ActorId, BranchName, CaseId, CommitId, LockId};
+use med_roi::{BooleanOp, RoiId, RoiKind, RtRoiType};
 
 use crate::tools::tool_definitions;
 
@@ -118,53 +116,174 @@ impl McpServer {
                     .and_then(Value::as_str)
                     .ok_or_else(|| MedError::Command("missing name".into()))?
                     .to_string();
-                let color: [u8; 4] = args
-                    .get("color")
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(|e| MedError::Command(format!("invalid color: {e}")))?
-                    .unwrap_or([245, 76, 76, 255]);
-                let rt_type: RtRoiType = args
-                    .get("rt_type")
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(|e| MedError::Command(format!("invalid rt_type: {e}")))?
-                    .unwrap_or(RtRoiType::Gtv);
-                let backend: RepresentationKind =
-                    serde_json::from_value(args.get("backend").cloned().unwrap_or(json!("voxel")))
-                        .map_err(|e| MedError::Command(format!("invalid backend: {e}")))?;
+                let color: [u8; 4] = parse_opt(args, "color")?.unwrap_or([245, 76, 76, 255]);
+                let rt_type: RtRoiType = parse_opt(args, "rt_type")?.unwrap_or(RtRoiType::Gtv);
+                let kind: RoiKind = parse_opt(args, "kind")?.unwrap_or(RoiKind::Sdf);
                 let summary = self.session.dispatch(EditCommand::CreateRoi {
                     name: roi_name,
                     color,
                     rt_type,
-                    backend,
+                    kind,
                 })?;
                 text_result(&summary)
             }
-            "paint_brush" => {
+            "delete_roi" => {
+                let roi_id = parse_roi_id(args, "roi_id")?;
+                let summary = self.session.dispatch(EditCommand::DeleteRoi { roi_id })?;
+                text_result(&summary)
+            }
+            "set_roi_visibility" => {
+                let roi_id = parse_roi_id(args, "roi_id")?;
+                let visible: bool = parse_field(args, "visible")?;
+                let summary = self
+                    .session
+                    .dispatch(EditCommand::SetRoiVisibility { roi_id, visible })?;
+                text_result(&summary)
+            }
+            "brush_2d" => {
+                let roi_id = parse_roi_id(args, "roi_id")?;
+                let plane: SlicePlane = parse_field(args, "plane")?;
+                let slice_index: usize = parse_field(args, "slice_index")?;
+                let center_lps: [f64; 3] = parse_field(args, "center_lps")?;
+                let prev_lps: Option<[f64; 3]> = parse_opt(args, "prev_lps")?;
+                let radius_mm: f64 = parse_field(args, "radius_mm")?;
+                let erase = args.get("erase").and_then(Value::as_bool).unwrap_or(false);
+                let slice_lock = args
+                    .get("slice_lock")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let summary = self.session.dispatch(EditCommand::Brush2D {
+                    roi_id,
+                    plane,
+                    slice_index,
+                    center_lps,
+                    prev_lps,
+                    radius_mm,
+                    erase,
+                    slice_lock,
+                })?;
+                text_result(&summary)
+            }
+            "oblique_brush" => {
+                let roi_id = parse_roi_id(args, "roi_id")?;
+                let center_lps: [f64; 3] = parse_field(args, "center_lps")?;
+                let prev_lps: Option<[f64; 3]> = parse_opt(args, "prev_lps")?;
+                let radius_mm: f64 = parse_field(args, "radius_mm")?;
+                let erase = args.get("erase").and_then(Value::as_bool).unwrap_or(false);
+                let slice_lock = args
+                    .get("slice_lock")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let frame = self
+                    .session
+                    .view_state
+                    .active_oblique_frame(&self.session.volume.geometry);
+                let summary = self.session.dispatch(EditCommand::ObliqueBrush {
+                    roi_id,
+                    frame,
+                    center_lps,
+                    prev_lps,
+                    radius_mm,
+                    erase,
+                    slice_lock,
+                })?;
+                text_result(&summary)
+            }
+            "add_polygon" => {
+                let roi_id = parse_roi_id(args, "roi_id")?;
+                let plane: SlicePlane = parse_opt(args, "plane")?.unwrap_or(SlicePlane::Axial);
+                let slice_index: usize = parse_opt(args, "slice_index")?
+                    .unwrap_or(self.session.view_state.crosshair_ijk[2]);
+                let use_oblique = args
+                    .get("use_oblique")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let points_lps: Vec<[f64; 3]> = parse_field(args, "points_lps")?;
+                let erase = args.get("erase").and_then(Value::as_bool).unwrap_or(false);
+                let frame = if use_oblique {
+                    self.session
+                        .view_state
+                        .active_oblique_frame(&self.session.volume.geometry)
+                } else {
+                    PlaneFrame::from_orthogonal(&self.session.volume.geometry, plane, slice_index)
+                };
+                let summary = self.session.dispatch(EditCommand::AddPolygon {
+                    roi_id,
+                    frame,
+                    points_lps,
+                    erase,
+                })?;
+                text_result(&summary)
+            }
+            "apply_spline" => {
+                let roi_id = parse_roi_id(args, "roi_id")?;
+                let plane: SlicePlane = parse_opt(args, "plane")?.unwrap_or(SlicePlane::Axial);
+                let slice_index: usize = parse_opt(args, "slice_index")?
+                    .unwrap_or(self.session.view_state.crosshair_ijk[2]);
+                let use_oblique = args
+                    .get("use_oblique")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let control_points_lps: Vec<[f64; 3]> = parse_field(args, "control_points_lps")?;
+                let frame = use_oblique.then(|| {
+                    self.session
+                        .view_state
+                        .active_oblique_frame(&self.session.volume.geometry)
+                });
+                let summary = self.session.dispatch(EditCommand::ApplySpline {
+                    roi_id,
+                    frame,
+                    plane,
+                    slice_index,
+                    control_points_lps,
+                })?;
+                text_result(&summary)
+            }
+            "nudge_3d" => {
+                let roi_id = parse_roi_id(args, "roi_id")?;
+                let prev_lps: [f64; 3] = parse_field(args, "prev_lps")?;
+                let center_lps: [f64; 3] = parse_field(args, "center_lps")?;
+                let radius_mm: f64 = parse_field(args, "radius_mm")?;
+                let erase_override: Option<bool> = parse_opt(args, "erase_override")?;
+                let summary = self.session.dispatch(EditCommand::Nudge3D {
+                    roi_id,
+                    center_lps,
+                    prev_lps,
+                    radius_mm,
+                    erase_override,
+                })?;
+                text_result(&summary)
+            }
+            "sculpt_3d" => {
                 let roi_id = parse_roi_id(args, "roi_id")?;
                 let center_lps: [f64; 3] = parse_field(args, "center_lps")?;
                 let radius_mm: f64 = parse_field(args, "radius_mm")?;
-                let erase = args.get("erase").and_then(Value::as_bool).unwrap_or(false);
-                let summary = self.session.dispatch(EditCommand::PaintBrush3D {
+                let displacement_mm: f64 = parse_field(args, "displacement_mm")?;
+                let summary = self.session.dispatch(EditCommand::Sculpt3D {
                     roi_id,
                     center_lps,
                     radius_mm,
-                    erase,
+                    displacement_mm,
                 })?;
+                text_result(&summary)
+            }
+            "finish_stroke" => {
+                let roi_id = parse_roi_id(args, "roi_id")?;
+                let summary = self
+                    .session
+                    .dispatch(EditCommand::FinishStroke { roi_id })?;
                 text_result(&summary)
             }
             "threshold_roi" => {
                 let roi_id = parse_roi_id(args, "roi_id")?;
                 let min_hu: f32 = parse_field(args, "min_hu")?;
                 let max_hu: f32 = parse_field(args, "max_hu")?;
+                let bounds_lps: Option<([f64; 3], [f64; 3])> = parse_opt(args, "bounds_lps")?;
                 let summary = self.session.dispatch(EditCommand::ThresholdRoi {
                     roi_id,
                     min_hu,
                     max_hu,
-                    bounds_lps: None,
+                    bounds_lps,
                 })?;
                 text_result(&summary)
             }
@@ -177,103 +296,58 @@ impl McpServer {
                 text_result(&summary)
             }
             "boolean_roi" => {
-                let target_roi = parse_roi_id(args, "target_roi")?;
-                let other_roi = parse_roi_id(args, "other_roi")?;
+                let target_id = parse_roi_id(args, "target_id")?;
+                let other_id = parse_roi_id(args, "other_id")?;
                 let op: BooleanOp = parse_field(args, "op")?;
                 let summary = self.session.dispatch(EditCommand::BooleanRoi {
-                    target_roi,
-                    other_roi,
+                    target_id,
+                    other_id,
                     op,
                 })?;
                 text_result(&summary)
             }
-            "contour_brush" => {
-                let roi_id = parse_roi_id(args, "roi_id")?;
-                let plane: SlicePlane = parse_field(args, "plane")?;
-                let slice_index: usize = parse_field(args, "slice_index")?;
-                let center_lps: [f64; 3] = parse_field(args, "center_lps")?;
-                let prev_lps: Option<[f64; 3]> = args
-                    .get("prev_lps")
-                    .cloned()
-                    .filter(|v| !v.is_null())
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(|e| MedError::Command(format!("invalid prev_lps: {e}")))?;
-                let radius_mm: f64 = parse_field(args, "radius_mm")?;
-                let erase = args.get("erase").and_then(Value::as_bool).unwrap_or(false);
-                let summary = self.session.dispatch(EditCommand::ContourBrush2D {
-                    roi_id,
-                    plane,
-                    slice_index,
-                    center_lps,
-                    prev_lps,
-                    radius_mm,
-                    erase,
-                })?;
-                text_result(&summary)
-            }
-            "add_contour_polygon" => {
-                let roi_id = parse_roi_id(args, "roi_id")?;
-                let slice_index: i32 = parse_field(args, "slice_index")?;
-                let points_lps: Vec<[f64; 3]> = parse_field(args, "points_lps")?;
-                let summary = self.session.dispatch(EditCommand::AddContourPolygon {
-                    roi_id,
-                    slice_index,
-                    points_lps,
-                })?;
-                text_result(&summary)
-            }
-            "interpolate_contours" => {
-                let roi_id = parse_roi_id(args, "roi_id")?;
-                let summary = self
-                    .session
-                    .dispatch(EditCommand::InterpolateContours { roi_id })?;
-                text_result(&summary)
-            }
-            "smooth_mesh" => {
+            "curvature_smooth_roi" => {
                 let roi_id = parse_roi_id(args, "roi_id")?;
                 let iterations =
                     args.get("iterations").and_then(Value::as_u64).unwrap_or(2) as usize;
-                let lambda = args.get("lambda").and_then(Value::as_f64).unwrap_or(0.5) as f32;
-                let summary = self.session.dispatch(EditCommand::SmoothMesh {
-                    roi_id,
-                    iterations,
-                    lambda,
-                })?;
-                text_result(&summary)
-            }
-            "sculpt_mesh" => {
-                let roi_id = parse_roi_id(args, "roi_id")?;
-                let center_lps: [f32; 3] = parse_field(args, "center_lps")?;
-                let radius_mm: f32 = parse_field(args, "radius_mm")?;
-                let displacement_mm: f32 = parse_field(args, "displacement_mm")?;
-                let summary = self.session.dispatch(EditCommand::SculptMesh {
-                    roi_id,
-                    center_lps,
-                    radius_mm,
-                    displacement_mm,
-                })?;
-                text_result(&summary)
-            }
-            "deform_mesh" => {
-                let roi_id = parse_roi_id(args, "roi_id")?;
-                let center_lps: [f32; 3] = parse_field(args, "center_lps")?;
-                let radius_mm: f32 = parse_field(args, "radius_mm")?;
-                let delta_lps: [f32; 3] = parse_field(args, "delta_lps")?;
-                let summary = self.session.dispatch(EditCommand::DeformMesh {
-                    roi_id,
-                    center_lps,
-                    radius_mm,
-                    delta_lps,
-                })?;
-                text_result(&summary)
-            }
-            "convert_roi_backend" => {
-                let roi_id = parse_roi_id(args, "roi_id")?;
-                let target: RepresentationKind = parse_field(args, "target")?;
                 let summary = self
                     .session
-                    .dispatch(EditCommand::ConvertRoiBackend { roi_id, target })?;
+                    .dispatch(EditCommand::CurvatureSmoothRoi { roi_id, iterations })?;
+                text_result(&summary)
+            }
+            "set_oblique_plane" => {
+                let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let vs = &self.session.view_state;
+                let tilt_x_deg = args
+                    .get("tilt_x_deg")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(vs.oblique_tilt_x_deg);
+                let tilt_y_deg = args
+                    .get("tilt_y_deg")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(vs.oblique_tilt_y_deg);
+                let spin_z_deg = args
+                    .get("spin_z_deg")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(vs.oblique_spin_z_deg);
+                let offset_mm = args
+                    .get("offset_mm")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(vs.oblique_offset_mm);
+                let summary = self.session.dispatch(EditCommand::SetObliquePlane {
+                    enabled,
+                    tilt_x_deg,
+                    tilt_y_deg,
+                    spin_z_deg,
+                    offset_mm,
+                })?;
+                text_result(&summary)
+            }
+            "set_margin_preview" => {
+                let margin_mm: f32 = parse_field(args, "margin_mm")?;
+                let summary = self
+                    .session
+                    .dispatch(EditCommand::SetMarginPreview { margin_mm })?;
                 text_result(&summary)
             }
             "undo" => {
@@ -352,60 +426,6 @@ impl McpServer {
                     ]
                 }))
             }
-            "set_oblique_plane" => {
-                let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                let vs = &self.session.view_state;
-                let tilt_x_deg = args
-                    .get("tilt_x_deg")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(vs.oblique_tilt_x_deg);
-                let tilt_y_deg = args
-                    .get("tilt_y_deg")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(vs.oblique_tilt_y_deg);
-                let spin_z_deg = args
-                    .get("spin_z_deg")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(vs.oblique_spin_z_deg);
-                let offset_mm = args
-                    .get("offset_mm")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(vs.oblique_offset_mm);
-                let summary = self.session.dispatch(EditCommand::SetObliquePlane {
-                    enabled,
-                    tilt_x_deg,
-                    tilt_y_deg,
-                    spin_z_deg,
-                    offset_mm,
-                })?;
-                text_result(&summary)
-            }
-            "oblique_contour_brush" => {
-                let roi_id = parse_roi_id(args, "roi_id")?;
-                let center_lps: [f64; 3] = parse_field(args, "center_lps")?;
-                let prev_lps: Option<[f64; 3]> = args
-                    .get("prev_lps")
-                    .cloned()
-                    .filter(|v| !v.is_null())
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(|e| MedError::Command(format!("invalid prev_lps: {e}")))?;
-                let radius_mm: f64 = parse_field(args, "radius_mm")?;
-                let erase = args.get("erase").and_then(Value::as_bool).unwrap_or(false);
-                let frame = self
-                    .session
-                    .view_state
-                    .active_oblique_frame(&self.session.volume.geometry);
-                let summary = self.session.dispatch(EditCommand::ObliqueContourBrush {
-                    roi_id,
-                    frame,
-                    center_lps,
-                    prev_lps,
-                    radius_mm,
-                    erase,
-                })?;
-                text_result(&summary)
-            }
             "run_visual_qa" => {
                 let out_dir = args
                     .get("out_dir")
@@ -413,98 +433,6 @@ impl McpServer {
                     .unwrap_or("artifacts/qa");
                 let report = run_visual_qa(Path::new(out_dir))?;
                 text_result(&report)
-            }
-            "vault_commit_session" => {
-                let vault_dir = require_str(args, "vault_dir")?;
-                let case_str = require_str(args, "case_id")?;
-                let branch_str = args.get("branch").and_then(Value::as_str).unwrap_or("main");
-                let author_str = args
-                    .get("author")
-                    .and_then(Value::as_str)
-                    .unwrap_or("mcp-agent");
-                let message = require_str(args, "message")?;
-
-                let vault = Vault::open(vault_dir).map_err(map_vault_err)?;
-                let case_id = CaseId::new(case_str).map_err(map_vault_err)?;
-                let branch = BranchName::new(branch_str).map_err(map_vault_err)?;
-                let author = ActorId::new(author_str).map_err(map_vault_err)?;
-
-                if vault.get_case(&case_id).map_err(map_vault_err)?.is_none() {
-                    vault
-                        .create_case(
-                            case_id.clone(),
-                            None,
-                            &self.session.volume.modality,
-                            &self.session.volume.series_description,
-                        )
-                        .map_err(map_vault_err)?;
-                }
-                let expected_head = vault
-                    .get_branch(&case_id, &branch)
-                    .map_err(map_vault_err)?
-                    .map(|b| b.head_commit_id);
-                let parents = expected_head.iter().cloned().collect();
-                let cmd_log: Vec<Value> = self
-                    .session
-                    .command_log
-                    .iter()
-                    .map(|c| serde_json::to_value(c).unwrap_or(Value::Null))
-                    .collect();
-                let commit = vault
-                    .commit_state(CommitInput {
-                        case_id: &case_id,
-                        branch: &branch,
-                        expected_branch_head: expected_head,
-                        parents,
-                        volume: &self.session.volume,
-                        rois: &mut self.session.rois,
-                        edit_commands: &cmd_log,
-                        author: &author,
-                        message,
-                        initial_provenance: vec![],
-                    })
-                    .map_err(map_vault_err)?;
-                text_result(&commit)
-            }
-            "vault_lock_commit" => {
-                let vault_dir = require_str(args, "vault_dir")?;
-                let commit_str = require_str(args, "commit_id")?;
-                let actor_str = args
-                    .get("actor")
-                    .and_then(Value::as_str)
-                    .unwrap_or("mcp-reviewer");
-                let reason = require_str(args, "reason")?;
-                let lock_id_opt = args
-                    .get("lock_id")
-                    .and_then(Value::as_str)
-                    .map(LockId::new)
-                    .transpose()
-                    .map_err(map_vault_err)?;
-
-                let vault = Vault::open(vault_dir).map_err(map_vault_err)?;
-                let commit_id = CommitId::parse(commit_str).map_err(map_vault_err)?;
-                let actor = ActorId::new(actor_str).map_err(map_vault_err)?;
-                let lock = vault
-                    .lock_commit(&commit_id, &actor, reason, lock_id_opt)
-                    .map_err(map_vault_err)?;
-                text_result(&lock)
-            }
-            "vault_fetch_lock" => {
-                let vault_dir = require_str(args, "vault_dir")?;
-                let lock_str = require_str(args, "lock_id")?;
-                let out_dir = require_str(args, "out_dir")?;
-
-                let vault = Vault::open(vault_dir).map_err(map_vault_err)?;
-                let lock_id = LockId::new(lock_str).map_err(map_vault_err)?;
-                let manifest =
-                    fetch_lock_to_dir(&vault, &lock_id, out_dir).map_err(map_vault_err)?;
-                text_result(&manifest)
-            }
-            "vault_status" => {
-                let vault_dir = require_str(args, "vault_dir")?;
-                let vault = Vault::open(vault_dir).map_err(map_vault_err)?;
-                let status = vault.status().map_err(map_vault_err)?;
-                text_result(&status)
             }
             other => Err(MedError::Command(format!("unknown tool: {other}"))),
         }
@@ -555,12 +483,11 @@ fn parse_field<T: serde::de::DeserializeOwned>(args: &Value, key: &str) -> Resul
     serde_json::from_value(v).map_err(|e| MedError::Command(format!("invalid {key}: {e}")))
 }
 
-fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+fn parse_opt<T: serde::de::DeserializeOwned>(args: &Value, key: &str) -> Result<Option<T>> {
     args.get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| MedError::Command(format!("missing string {key}")))
-}
-
-fn map_vault_err(err: med_vault_types::VaultError) -> MedError {
-    MedError::Command(err.to_string())
+        .cloned()
+        .filter(|v| !v.is_null())
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| MedError::Command(format!("invalid {key}: {e}")))
 }

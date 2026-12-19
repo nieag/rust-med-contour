@@ -4,7 +4,7 @@ use glam::DVec3;
 use wgpu::util::DeviceExt;
 
 use med_core::{ImageVolume, PlaneFrame, Result, SlicePlane, VolumeGeometry};
-use med_roi::{RepresentationKind, RoiSet, SdfDebugBoxKind};
+use med_roi::{RoiSet, SdfDebugBoxKind};
 
 use crate::context::GpuContext;
 use crate::renderer::ViewState;
@@ -27,6 +27,7 @@ struct ContourBuildInput<'a> {
     scale: [f32; 2],
     vp_size: [u32; 2],
     show_contours: bool,
+    margin_preview_mm: f32,
     show_sdf_debug: bool,
     oblique_cut: Option<PlaneFrame>,
 }
@@ -37,6 +38,7 @@ struct ObliqueContourInput<'a> {
     scale: [f32; 2],
     vp_size: [u32; 2],
     show_contours: bool,
+    margin_preview_mm: f32,
     show_sdf_debug: bool,
 }
 
@@ -54,7 +56,7 @@ struct MprGpuUpload<'a> {
 }
 
 type ContourLoopList = Vec<Vec<[f64; 3]>>;
-type SlotContourCache = HashMap<(u32, u64, bool), ContourLoopList>;
+type SlotContourCache = HashMap<(u32, u64, u32), ContourLoopList>;
 
 #[derive(Debug, Default)]
 struct MprSlotCache {
@@ -302,7 +304,7 @@ impl MprPass {
                 rois,
                 u_dim,
                 v_dim,
-                show_voxel_fill: vs.show_voxel_fill,
+                show_fill: vs.show_fill,
                 overlay_key,
             },
             OverlaySliceTarget::Orthogonal(plane, slice_index),
@@ -313,27 +315,30 @@ impl MprPass {
         } else {
             None
         };
-        let contour_verts = if vs.show_contours || vs.show_sdf_debug || oblique_cut.is_some() {
-            let (c_verts, hits, misses) = build_contour_quad_vertices(
-                &ContourBuildInput {
-                    geom: &volume.geometry,
-                    plane,
-                    slice_index,
-                    scale: [scale_x, scale_y],
-                    vp_size: [vp_w, vp_h],
-                    show_contours: vs.show_contours,
-                    show_sdf_debug: vs.show_sdf_debug,
-                    oblique_cut,
-                },
-                rois,
-                &mut self.slots[slot_idx].contour_cache,
-            )?;
-            self.contour_hits += hits;
-            self.contour_misses += misses;
-            c_verts
-        } else {
-            Vec::new()
-        };
+        let margin_active = vs.margin_preview_mm.abs() > 0.05;
+        let contour_verts =
+            if vs.show_contours || margin_active || vs.show_sdf_debug || oblique_cut.is_some() {
+                let (c_verts, hits, misses) = build_contour_quad_vertices(
+                    &ContourBuildInput {
+                        geom: &volume.geometry,
+                        plane,
+                        slice_index,
+                        scale: [scale_x, scale_y],
+                        vp_size: [vp_w, vp_h],
+                        show_contours: vs.show_contours,
+                        margin_preview_mm: vs.margin_preview_mm,
+                        show_sdf_debug: vs.show_sdf_debug,
+                        oblique_cut,
+                    },
+                    rois,
+                    &mut self.slots[slot_idx].contour_cache,
+                )?;
+                self.contour_hits += hits;
+                self.contour_misses += misses;
+                c_verts
+            } else {
+                Vec::new()
+            };
 
         self.upload_and_draw(
             ctx,
@@ -410,13 +415,14 @@ impl MprPass {
                 rois,
                 u_dim,
                 v_dim,
-                show_voxel_fill: vs.show_voxel_fill,
+                show_fill: vs.show_fill,
                 overlay_key,
             },
             OverlaySliceTarget::Oblique(&ob_frame),
         )?;
 
-        let contour_verts = if vs.show_contours || vs.show_sdf_debug {
+        let margin_active = vs.margin_preview_mm.abs() > 0.05;
+        let contour_verts = if vs.show_contours || margin_active || vs.show_sdf_debug {
             let (c_verts, hits, misses) = build_oblique_contour_vertices(
                 &ObliqueContourInput {
                     geom: &volume.geometry,
@@ -424,6 +430,7 @@ impl MprPass {
                     scale: [scale_x, scale_y],
                     vp_size: [vp_w, vp_h],
                     show_contours: vs.show_contours,
+                    margin_preview_mm: vs.margin_preview_mm,
                     show_sdf_debug: vs.show_sdf_debug,
                 },
                 rois,
@@ -592,7 +599,7 @@ impl MprPass {
             if vs.show_crosshair { 1.0 } else { 0.0 },
             up.scale[0],
             up.scale[1],
-            if vs.show_voxel_fill { 1.0 } else { 0.0 },
+            if vs.show_fill { 1.0 } else { 0.0 },
             0.0,
             0.0,
         ];
@@ -733,7 +740,7 @@ struct OverlayRequest<'a> {
     rois: &'a mut RoiSet,
     u_dim: usize,
     v_dim: usize,
-    show_voxel_fill: bool,
+    show_fill: bool,
     overlay_key: u64,
 }
 
@@ -744,7 +751,7 @@ fn resolve_slot_overlay(
 ) -> Result<Option<Vec<u8>>> {
     let dims_match =
         slot.tex_dims == (req.u_dim as u32, req.v_dim as u32) && slot.overlay_tex.is_some();
-    if !req.show_voxel_fill {
+    if !req.show_fill {
         if dims_match && slot.overlay_zeroed {
             return Ok(None);
         }
@@ -760,46 +767,26 @@ fn resolve_slot_overlay(
     let mut overlay_rgba = vec![0u8; req.u_dim * req.v_dim * 4];
     match target {
         OverlaySliceTarget::Orthogonal(plane, slice_index) => {
-            for roi in &mut req.rois.rois {
-                if !roi.metadata.visible {
-                    continue;
-                }
-                let color = roi.metadata.color;
-                let alpha = roi.metadata.opacity.clamp(0.05, 0.90);
-                let mask = roi.ensure_voxel(&req.volume.geometry)?;
-                let (_, _, slice_mask) =
-                    mask.extract_slice_mask_on(&req.volume.geometry, plane, slice_index)?;
-                for (px_idx, &m) in slice_mask.iter().enumerate() {
-                    if m > 0 {
-                        blend_overlay_px(&mut overlay_rgba, px_idx, color, alpha);
-                    }
+            for roi in &req.rois.rois {
+                if roi.metadata.visible {
+                    roi.rasterize_orthogonal_fill_rgba(
+                        &req.volume.geometry,
+                        plane,
+                        slice_index,
+                        &mut overlay_rgba,
+                    );
                 }
             }
         }
         OverlaySliceTarget::Oblique(ob_frame) => {
-            let max_u = (req.u_dim.saturating_sub(1)).max(1) as f64;
-            let max_v = (req.v_dim.saturating_sub(1)).max(1) as f64;
-            for roi in &mut req.rois.rois {
-                if !roi.metadata.visible {
-                    continue;
-                }
-                let color = roi.metadata.color;
-                let alpha = roi.metadata.opacity.clamp(0.05, 0.90);
-                let mask = roi.ensure_voxel(&req.volume.geometry)?;
-                for row in 0..req.v_dim {
-                    let vn = row as f64 / max_v;
-                    for col in 0..req.u_dim {
-                        let un = col as f64 / max_u;
-                        let lps = ob_frame.norm_uv_to_lps(un, vn);
-                        if mask.sample_trilinear_lps(lps) >= 0.5 {
-                            blend_overlay_px(
-                                &mut overlay_rgba,
-                                row * req.u_dim + col,
-                                color,
-                                alpha,
-                            );
-                        }
-                    }
+            for roi in &req.rois.rois {
+                if roi.metadata.visible {
+                    roi.rasterize_oblique_fill_rgba(
+                        ob_frame,
+                        req.u_dim,
+                        req.v_dim,
+                        &mut overlay_rgba,
+                    );
                 }
             }
         }
@@ -808,22 +795,6 @@ fn resolve_slot_overlay(
     slot.overlay_zeroed = false;
     slot.overlay_key = req.overlay_key;
     Ok(Some(overlay_rgba))
-}
-
-#[inline]
-fn blend_overlay_px(overlay_rgba: &mut [u8], px_idx: usize, color: [u8; 4], alpha: f32) {
-    let base = px_idx * 4;
-    let dst_a = overlay_rgba[base + 3] as f32 / 255.0;
-    let out_a = alpha + dst_a * (1.0 - alpha);
-    if out_a > 1e-4 {
-        for c in 0..3 {
-            let src_c = color[c] as f32 / 255.0;
-            let dst_c = overlay_rgba[base + c] as f32 / 255.0;
-            let blended = (src_c * alpha + dst_c * dst_a * (1.0 - alpha)) / out_a;
-            overlay_rgba[base + c] = (blended * 255.0).round() as u8;
-        }
-        overlay_rgba[base + 3] = (out_a * 255.0).round() as u8;
-    }
 }
 
 /// Computes aspect-ratio scaling `(scale_x, scale_y)` from physical slice mm dimensions.
@@ -848,6 +819,87 @@ pub fn compute_aspect_scale(
     compute_aspect_scale_mm(phys_w, phys_h, vp_w, vp_h)
 }
 
+struct RoiContourRibbonInput<'a> {
+    frame: &'a PlaneFrame,
+    vp_half: [f32; 2],
+    show_contours: bool,
+    margin_preview_mm: f32,
+}
+
+fn emit_sdf_contours_and_margin(
+    input: &RoiContourRibbonInput<'_>,
+    rois: &RoiSet,
+    contour_cache: &mut SlotContourCache,
+    verts: &mut Vec<[f32; 6]>,
+    project_ndc: impl Fn([f64; 3]) -> [f32; 2],
+) -> (usize, usize) {
+    let margin_iso = input.margin_preview_mm.clamp(-4.0, 4.0);
+    let margin_active = margin_iso.abs() > 0.05;
+    if !input.show_contours && !margin_active {
+        return (0, 0);
+    }
+
+    let zero_bits = 0.0_f32.to_bits();
+    let preview_bits = margin_iso.to_bits();
+    let [half_w, half_h] = input.vp_half;
+    let mut hits = 0usize;
+    let mut misses = 0usize;
+
+    for roi in &rois.rois {
+        if !roi.metadata.visible {
+            continue;
+        }
+        let base_c = [
+            roi.metadata.color[0] as f32 / 255.0,
+            roi.metadata.color[1] as f32 / 255.0,
+            roi.metadata.color[2] as f32 / 255.0,
+            0.95,
+        ];
+        let preview_c = [
+            (base_c[0] * 0.55 + 0.15).min(1.0),
+            (base_c[1] * 0.55 + 0.40).min(1.0),
+            (base_c[2] * 0.55 + 0.45).min(1.0),
+            0.60,
+        ];
+
+        let mut passes: [Option<(f32, f32, [f32; 4])>; 2] = [None, None];
+        if input.show_contours {
+            passes[0] = Some((0.0, 1.15, base_c));
+        }
+        if margin_active {
+            passes[1] = Some((margin_iso, 0.85, preview_c));
+        }
+
+        for pass in passes.into_iter().flatten() {
+            let (iso_mm, half_px, color) = pass;
+            let cache_key = (roi.id.0, roi.generation, iso_mm.to_bits());
+            if !contour_cache.contains_key(&cache_key) {
+                misses += 1;
+                contour_cache.retain(|&(id, cached_gen, cached_iso_bits), _| {
+                    id != roi.id.0
+                        || (cached_gen == roi.generation
+                            && (cached_iso_bits == zero_bits || cached_iso_bits == preview_bits))
+                });
+                let loops = roi.slice_on_plane_frame(input.frame, iso_mm);
+                contour_cache.insert(cache_key, loops);
+            } else {
+                hits += 1;
+            }
+
+            if let Some(loops_lps) = contour_cache.get(&cache_key) {
+                for poly_pts in loops_lps {
+                    let pts: Vec<[f32; 2]> = poly_pts.iter().map(|&lps| project_ndc(lps)).collect();
+                    if pts.len() >= 3 {
+                        emit_miter_ribbon_quads(&pts, half_w, half_h, half_px, color, verts);
+                    }
+                }
+            }
+        }
+    }
+
+    (hits, misses)
+}
+
 fn build_contour_quad_vertices(
     input: &ContourBuildInput<'_>,
     rois: &mut RoiSet,
@@ -859,11 +911,9 @@ fn build_contour_quad_vertices(
     let [scale_x, scale_y] = input.scale;
     let [vp_w, vp_h] = input.vp_size;
     let mut verts: Vec<[f32; 6]> = Vec::new();
-    let half_px = 1.15_f32;
     let half_w = (vp_w.max(1) as f32) * 0.5;
     let half_h = (vp_h.max(1) as f32) * 0.5;
-    let mut hits = 0usize;
-    let mut misses = 0usize;
+    let plane_frame = PlaneFrame::from_orthogonal(geom, plane, slice_index);
 
     let norm_to_ndc = |u_norm: f64, v_norm: f64| -> [f32; 2] {
         [
@@ -872,74 +922,24 @@ fn build_contour_quad_vertices(
         ]
     };
 
-    if input.show_contours {
-        for roi in &mut rois.rois {
-            if !roi.metadata.visible {
-                continue;
-            }
-            let c = [
-                roi.metadata.color[0] as f32 / 255.0,
-                roi.metadata.color[1] as f32 / 255.0,
-                roi.metadata.color[2] as f32 / 255.0,
-                0.95,
-            ];
-
-            let is_native =
-                plane == SlicePlane::Axial && roi.authoritative == RepresentationKind::Contour;
-            let cache_key = (roi.id.0, roi.generation, is_native);
-            if !contour_cache.contains_key(&cache_key) {
-                misses += 1;
-                contour_cache.retain(|&(id, _, _), _| id != roi.id.0);
-                let native_axial = if is_native {
-                    let contours = roi.ensure_contour(geom)?;
-                    if contours.basis.is_none() {
-                        Some(
-                            contours
-                                .slices
-                                .get(&(slice_index as i32))
-                                .map(|polys| {
-                                    polys
-                                        .iter()
-                                        .map(|p| p.points_lps.clone())
-                                        .collect::<Vec<_>>()
-                                })
-                                .unwrap_or_default(),
-                        )
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let loops = match native_axial {
-                    Some(l) => l,
-                    None => roi.slice_mesh_on_plane_cached(geom, plane, slice_index)?,
-                };
-                contour_cache.insert(cache_key, loops);
-            } else {
-                hits += 1;
-            }
-
-            if let Some(loops_lps) = contour_cache.get(&cache_key) {
-                for poly_pts in loops_lps {
-                    let pts: Vec<[f32; 2]> = poly_pts
-                        .iter()
-                        .map(|&lps| {
-                            let ijk = geom.lps_to_ijk(lps);
-                            let (un, vn) = plane.ijk_to_norm_uv(geom.dims, ijk);
-                            norm_to_ndc(un, vn)
-                        })
-                        .collect();
-                    if pts.len() >= 3 {
-                        emit_miter_ribbon_quads(&pts, half_w, half_h, half_px, c, &mut verts);
-                    }
-                }
-            }
-        }
-    }
+    let (hits, misses) = emit_sdf_contours_and_margin(
+        &RoiContourRibbonInput {
+            frame: &plane_frame,
+            vp_half: [half_w, half_h],
+            show_contours: input.show_contours,
+            margin_preview_mm: input.margin_preview_mm,
+        },
+        rois,
+        contour_cache,
+        &mut verts,
+        |lps| {
+            let ijk = geom.lps_to_ijk(lps);
+            let (un, vn) = plane.ijk_to_norm_uv(geom.dims, ijk);
+            norm_to_ndc(un, vn)
+        },
+    );
 
     if input.show_sdf_debug {
-        let plane_frame = PlaneFrame::from_orthogonal(geom, plane, slice_index);
         emit_sdf_debug_boxes_2d(
             &SdfDebugOverlayInput {
                 geom,
@@ -978,11 +978,8 @@ fn build_oblique_contour_vertices(
     let [scale_x, scale_y] = input.scale;
     let [vp_w, vp_h] = input.vp_size;
     let mut verts: Vec<[f32; 6]> = Vec::new();
-    let half_px = 1.15_f32;
     let half_w = (vp_w.max(1) as f32) * 0.5;
     let half_h = (vp_h.max(1) as f32) * 0.5;
-    let mut hits = 0usize;
-    let mut misses = 0usize;
 
     let norm_to_ndc = |u_norm: f64, v_norm: f64| -> [f32; 2] {
         [
@@ -991,77 +988,21 @@ fn build_oblique_contour_vertices(
         ]
     };
 
-    if input.show_contours {
-        for roi in &mut rois.rois {
-            if !roi.metadata.visible {
-                continue;
-            }
-            let c = [
-                roi.metadata.color[0] as f32 / 255.0,
-                roi.metadata.color[1] as f32 / 255.0,
-                roi.metadata.color[2] as f32 / 255.0,
-                0.95,
-            ];
-
-            let is_native = roi.authoritative == RepresentationKind::Contour;
-            let cache_key = (roi.id.0, roi.generation, is_native);
-            if !contour_cache.contains_key(&cache_key) {
-                misses += 1;
-                contour_cache.retain(|&(id, _, _), _| id != roi.id.0);
-                let native_loops = if is_native {
-                    let contours = roi.ensure_contour(geom)?;
-                    let basis = contours.effective_basis(geom);
-                    if basis.is_parallel_to(frame) {
-                        let offset = basis.plane_offset_mm(frame.origin_lps);
-                        let nearest_k = (offset / basis.slice_step_mm).round() as i32;
-                        let dist = (offset - nearest_k as f64 * basis.slice_step_mm).abs();
-                        if dist <= 0.45 * basis.slice_step_mm {
-                            Some(
-                                contours
-                                    .slices
-                                    .get(&nearest_k)
-                                    .map(|polys| {
-                                        polys
-                                            .iter()
-                                            .map(|p| p.points_lps.clone())
-                                            .collect::<Vec<_>>()
-                                    })
-                                    .unwrap_or_default(),
-                            )
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let loops = match native_loops {
-                    Some(l) => l,
-                    None => roi.slice_mesh_on_plane_frame_cached(geom, frame)?,
-                };
-                contour_cache.insert(cache_key, loops);
-            } else {
-                hits += 1;
-            }
-
-            if let Some(loops_lps) = contour_cache.get(&cache_key) {
-                for poly_pts in loops_lps {
-                    let pts: Vec<[f32; 2]> = poly_pts
-                        .iter()
-                        .map(|&lps| {
-                            let (un, vn) = frame.lps_to_norm_uv(lps);
-                            norm_to_ndc(un, vn)
-                        })
-                        .collect();
-                    if pts.len() >= 3 {
-                        emit_miter_ribbon_quads(&pts, half_w, half_h, half_px, c, &mut verts);
-                    }
-                }
-            }
-        }
-    }
+    let (hits, misses) = emit_sdf_contours_and_margin(
+        &RoiContourRibbonInput {
+            frame,
+            vp_half: [half_w, half_h],
+            show_contours: input.show_contours,
+            margin_preview_mm: input.margin_preview_mm,
+        },
+        rois,
+        contour_cache,
+        &mut verts,
+        |lps| {
+            let (un, vn) = frame.lps_to_norm_uv(lps);
+            norm_to_ndc(un, vn)
+        },
+    );
 
     if input.show_sdf_debug {
         emit_sdf_debug_boxes_2d(
@@ -1099,11 +1040,7 @@ fn sdf_debug_box_color_2d(kind: SdfDebugBoxKind) -> Option<[f32; 4]> {
     }
 }
 
-fn intersect_aabb_with_plane(
-    bmin: [f32; 3],
-    bmax: [f32; 3],
-    frame: &PlaneFrame,
-) -> Vec<[f64; 3]> {
+fn intersect_aabb_with_plane(bmin: [f32; 3], bmax: [f32; 3], frame: &PlaneFrame) -> Vec<[f64; 3]> {
     let corners = [
         DVec3::new(bmin[0] as f64, bmin[1] as f64, bmin[2] as f64),
         DVec3::new(bmax[0] as f64, bmin[1] as f64, bmin[2] as f64),
@@ -1192,11 +1129,13 @@ fn emit_sdf_debug_boxes_2d(
         ]
     };
 
-    for roi in &mut rois.rois {
+    for roi in &rois.rois {
         if !roi.metadata.visible {
             continue;
         }
-        let snap = roi.ensure_sdf_debug_snapshot(input.geom)?;
+        let Some(snap) = roi.sdf_debug_snapshot() else {
+            continue;
+        };
         for b in &snap.boxes {
             let Some(col) = sdf_debug_box_color_2d(b.kind) else {
                 continue;

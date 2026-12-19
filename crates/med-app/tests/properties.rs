@@ -1,6 +1,7 @@
 use med_app::{EditCommand, WorkspaceSession};
+use med_core::SlicePlane;
 use med_io::PhantomKind;
-use med_roi::RepresentationKind;
+use med_roi::RoiKind;
 use proptest::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -9,10 +10,20 @@ enum SessionOp {
         center: [f64; 3],
         radius: f64,
         erase: bool,
+        slice_lock: bool,
+    },
+    Nudge {
+        prev: [f64; 3],
+        center: [f64; 3],
+        radius: f64,
+    },
+    Sculpt {
+        center: [f64; 3],
+        radius: f64,
+        displacement: f64,
     },
     Margin(f64),
     Smooth,
-    Convert(RepresentationKind),
 }
 
 fn session_op_strategy() -> impl Strategy<Value = SessionOp> {
@@ -20,21 +31,37 @@ fn session_op_strategy() -> impl Strategy<Value = SessionOp> {
         (
             prop::array::uniform3(-12.0f64..12.0),
             4.0f64..10.0,
-            any::<bool>()
+            any::<bool>(),
+            any::<bool>(),
         )
-            .prop_map(|(center, radius, erase)| SessionOp::Brush {
+            .prop_map(|(center, radius, erase, slice_lock)| SessionOp::Brush {
                 center,
                 radius,
                 erase,
+                slice_lock,
+            }),
+        (
+            prop::array::uniform3(-10.0f64..10.0),
+            prop::array::uniform3(-10.0f64..10.0),
+            5.0f64..11.0,
+        )
+            .prop_map(|(prev, center, radius)| SessionOp::Nudge {
+                prev,
+                center,
+                radius,
+            }),
+        (
+            prop::array::uniform3(-10.0f64..10.0),
+            5.0f64..11.0,
+            prop_oneof![Just(2.0), Just(-2.0)],
+        )
+            .prop_map(|(center, radius, displacement)| SessionOp::Sculpt {
+                center,
+                radius,
+                displacement,
             }),
         prop_oneof![Just(2.0), Just(-2.0)].prop_map(SessionOp::Margin),
         Just(SessionOp::Smooth),
-        prop_oneof![
-            Just(RepresentationKind::Voxel),
-            Just(RepresentationKind::Contour),
-            Just(RepresentationKind::Mesh),
-        ]
-        .prop_map(SessionOp::Convert),
     ]
 }
 
@@ -47,26 +74,61 @@ proptest! {
     ) {
         if let Ok(mut session) = WorkspaceSession::from_phantom(PhantomKind::Calibration) {
             let target_id = session.rois.rois[0].id;
+            let nz = session.volume.geometry.dims[2];
             for op in ops {
                 let cmd = match op {
-                    SessionOp::Brush { center, radius, erase } => EditCommand::PaintBrush3D {
+                    SessionOp::Brush {
+                        center,
+                        radius,
+                        erase,
+                        slice_lock,
+                    } => {
+                        let k = session
+                            .volume
+                            .geometry
+                            .lps_to_ijk(center)[2]
+                            .round()
+                            .clamp(0.0, nz.saturating_sub(1) as f64)
+                            as usize;
+                        EditCommand::Brush2D {
+                            roi_id: target_id,
+                            plane: SlicePlane::Axial,
+                            slice_index: k,
+                            center_lps: center,
+                            prev_lps: None,
+                            radius_mm: radius,
+                            erase,
+                            slice_lock,
+                        }
+                    }
+                    SessionOp::Nudge {
+                        prev,
+                        center,
+                        radius,
+                    } => EditCommand::Nudge3D {
+                        roi_id: target_id,
+                        center_lps: center,
+                        prev_lps: prev,
+                        radius_mm: radius,
+                        erase_override: None,
+                    },
+                    SessionOp::Sculpt {
+                        center,
+                        radius,
+                        displacement,
+                    } => EditCommand::Sculpt3D {
                         roi_id: target_id,
                         center_lps: center,
                         radius_mm: radius,
-                        erase,
+                        displacement_mm: displacement,
                     },
                     SessionOp::Margin(margin_mm) => EditCommand::MarginRoi {
                         roi_id: target_id,
                         margin_mm,
                     },
-                    SessionOp::Smooth => EditCommand::SmoothMesh {
+                    SessionOp::Smooth => EditCommand::CurvatureSmoothRoi {
                         roi_id: target_id,
                         iterations: 1,
-                        lambda: 0.5,
-                    },
-                    SessionOp::Convert(target) => EditCommand::ConvertRoiBackend {
-                        roi_id: target_id,
-                        target,
                     },
                 };
                 let pre = session.summary();
@@ -81,14 +143,26 @@ proptest! {
                     prop_assert!(undone.is_ok());
                     if let Ok(u) = undone {
                         prop_assert_eq!(u.rois.len(), before_sum.rois.len());
-                        prop_assert_eq!(u.rois[0].authoritative, before_sum.rois[0].authoritative);
-                        prop_assert_eq!(u.rois[0].metrics.voxel_count, before_sum.rois[0].metrics.voxel_count);
+                        prop_assert_eq!(u.rois[0].kind, before_sum.rois[0].kind);
+                        prop_assert!(
+                            (u.rois[0].metrics.volume_cc - before_sum.rois[0].metrics.volume_cc).abs()
+                                < 1e-6
+                        );
                     }
                     let redone = session.dispatch(EditCommand::Redo);
                     prop_assert!(redone.is_ok());
                     if let Ok(r) = redone {
-                        prop_assert_eq!(r.rois[0].authoritative, after_sum.rois[0].authoritative);
-                        prop_assert_eq!(r.rois[0].metrics.voxel_count, after_sum.rois[0].metrics.voxel_count);
+                        prop_assert_eq!(r.rois[0].kind, after_sum.rois[0].kind);
+                        prop_assert!(
+                            (r.rois[0].metrics.volume_cc - after_sum.rois[0].metrics.volume_cc).abs()
+                                < 1e-6
+                        );
+                    }
+                    let depth_before_finish = session.undo_stack.len();
+                    let finished = session.dispatch(EditCommand::FinishStroke { roi_id: target_id });
+                    prop_assert!(finished.is_ok());
+                    if let Ok(f_sum) = finished {
+                        prop_assert_eq!(f_sum.undo_depth, depth_before_finish);
                     }
                 }
             }
@@ -106,6 +180,7 @@ proptest! {
                     prop_assert_eq!(sum.rois.len(), expected_summary.rois.len());
                     for (a, b) in sum.rois.iter().zip(expected_summary.rois.iter()) {
                         prop_assert_eq!(&a.name, &b.name);
+                        prop_assert_eq!(a.kind, RoiKind::Sdf);
                     }
                 }
             }

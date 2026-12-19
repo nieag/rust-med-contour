@@ -10,9 +10,7 @@ use dicom_object::{FileMetaTableBuilder, InMemDicomObject, from_reader};
 use glam::DVec3;
 
 use med_core::{ImageVolume, MedError, Result, VolumeGeometry};
-use med_roi::{
-    ContourPolygon, ContourSet, RepresentationKind, RoiMetadata, RoiSet, RtRoiType, mesh_to_contour,
-};
+use med_roi::{ContourPolygon, ContourSet, RoiMetadata, RoiSet, RtRoiType};
 
 const RT_STRUCTURE_SET_STORAGE_UID: &str = "1.2.840.10008.5.1.4.1.1.481.3";
 const CT_IMAGE_STORAGE_UID: &str = "1.2.840.10008.5.1.4.1.1.2";
@@ -25,20 +23,11 @@ pub fn write_rtstruct_bytes(volume: &ImageVolume, rois: &mut RoiSet) -> Result<V
 
     let frame_uid = "1.2.826.0.1.3680043.8.498.1001";
 
-    for (idx, roi) in rois.rois.iter_mut().enumerate() {
+    for (idx, roi) in rois.rois.iter().enumerate() {
         let roi_num = (idx + 1) as i32;
         let roi_num_str = roi_num.to_string();
         let meta = roi.metadata.clone();
-        let is_oblique_contour = roi.authoritative == RepresentationKind::Contour
-            && roi.ensure_contour(&volume.geometry)?.basis.is_some();
-        let resliced;
-        let contours = if is_oblique_contour {
-            let mesh = roi.ensure_mesh(&volume.geometry)?.clone();
-            resliced = mesh_to_contour(&mesh, &volume.geometry)?;
-            &resliced
-        } else {
-            roi.ensure_contour(&volume.geometry)?
-        };
+        let contours = roi.export_to_contours(&volume.geometry)?;
 
         ss_items.push(InMemDicomObject::from_element_iter([
             DataElement::new(tags::ROI_NUMBER, VR::IS, roi_num_str.as_str()),
@@ -222,8 +211,8 @@ pub fn read_rtstruct_bytes(bytes: &[u8], geom: &VolumeGeometry) -> Result<RoiSet
                     && let Ok(vals) = cdata_elem.to_multi_float64()
                 {
                     let mut pts = Vec::with_capacity(vals.len() / 3);
-                    for triple in vals.chunks_exact(3) {
-                        pts.push([triple[0], triple[1], triple[2]]);
+                    for triple in vals.as_chunks::<3>().0 {
+                        pts.push(*triple);
                     }
                     if pts.len() >= 3 {
                         let k = geom.lps_to_ijk(pts[0])[2].round() as i32;
@@ -232,7 +221,7 @@ pub fn read_rtstruct_bytes(bytes: &[u8], geom: &VolumeGeometry) -> Result<RoiSet
                 }
             }
         }
-        rois.add_contour(RoiMetadata::new(name, color, rt_type), contours);
+        rois.add_from_contours(RoiMetadata::new(name, color, rt_type), &contours, geom)?;
     }
 
     Ok(rois)
@@ -433,7 +422,7 @@ pub fn read_dicom_ct_slices_bytes(slices: &[&[u8]]) -> Result<ImageVolume> {
             ));
         }
         let mut hu_pixels = Vec::with_capacity(count);
-        for ch in raw_px[..count * 2].chunks_exact(2) {
+        for ch in raw_px[..count * 2].as_chunks::<2>().0 {
             let stored = if pixel_rep == 1 {
                 i16::from_le_bytes([ch[0], ch[1]]) as f64
             } else {

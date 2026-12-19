@@ -7,44 +7,35 @@ use serde_json::Value;
 
 const LAYERS: &[(&str, u8)] = &[
     ("med-core", 0),
-    ("med-cas", 0),
     ("med-roi", 1),
     ("med-io", 2),
-    ("med-vault-types", 2),
     ("med-render", 3),
-    ("med-vault", 3),
     ("med-app", 4),
     ("med-mcp", 5),
     ("med-wasm", 5),
-    ("med-vault-server", 5),
     ("med-cli", 6),
 ];
 
 const JS_LAYERS: &[(&str, u8)] = &[
     ("@medcontour/protocol", 0),
-    ("@medcontour/vault-client", 1),
     ("@medcontour/editor-engine", 1),
     ("@medcontour/ui", 1),
-    ("@medcontour/hub", 2),
     ("@medcontour/editor", 2),
 ];
 
 const JS_WORKSPACES: &[&str] = &[
     "packages/med-protocol/package.json",
-    "packages/med-vault-client/package.json",
     "packages/med-editor-engine/package.json",
     "packages/med-ui/package.json",
-    "apps/hub/package.json",
     "apps/editor/package.json",
 ];
 
-const UI_FEATURE_ROOTS: &[&str] = &["apps/hub/src/features", "apps/editor/src/features"];
+const UI_FEATURE_ROOTS: &[&str] = &["apps/editor/src/features"];
 
 const ALLOWED_MARKDOWN: &[&str] = &[
     "ARCHITECTURE.md",
     "AGENTS.md",
     "README.md",
-    "docs/BACKEND_DESIGN.md",
     "docs/REDESIGN_HANDOVER.md",
     "docs/WORKBENCH_DESIGN.md",
 ];
@@ -334,20 +325,6 @@ fn check_rust_hygiene(root: &Path) -> Vec<String> {
             }
         };
         errors.extend(scan_rust_comments_and_allows(&rel, &src));
-        if !rel.starts_with("crates/xtask/src/") {
-            if src.contains("rusqlite") && !rel.starts_with("crates/med-vault/src/db/") {
-                errors.push(format!(
-                    "Direct rusqlite usage banned outside crates/med-vault/src/db/: {rel}"
-                ));
-            }
-            if (src.contains("blobs/worm") || src.contains("blobs/hot"))
-                && !rel.starts_with("crates/med-cas/src/")
-            {
-                errors.push(format!(
-                    "Direct CAS tier path literal banned outside crates/med-cas/src/: {rel}"
-                ));
-            }
-        }
     }
 
     let crates_dir = root.join("crates");
@@ -567,7 +544,7 @@ fn check_feature_map(root: &Path) -> Vec<String> {
     errors
 }
 
-/// Validates the JS/TS monorepo package DAG and ensures `apps/hub` has zero editor-engine/Tauri deps.
+/// Validates the standalone JS/TS monorepo package DAG (`protocol` -> `editor-engine`/`ui` -> `editor`).
 pub fn validate_js_package_manifest(rel: &str, manifest: &Value) -> Vec<String> {
     let mut errors = Vec::new();
     let Some(pkg_name) = manifest.get("name").and_then(Value::as_str) else {
@@ -586,13 +563,6 @@ pub fn validate_js_package_manifest(rel: &str, manifest: &Value) -> Vec<String> 
             continue;
         };
         for dep_name in deps.keys() {
-            if pkg_name == "@medcontour/hub"
-                && (dep_name == "@medcontour/editor-engine" || dep_name.starts_with("@tauri-apps/"))
-            {
-                errors.push(format!(
-                    "JS boundary violation: {pkg_name} cannot depend on {dep_name}"
-                ));
-            }
             if dep_name.starts_with("@medcontour/") {
                 match js_layer_of(dep_name) {
                     Some(dep_layer) if dep_layer >= pkg_layer => {
@@ -897,6 +867,137 @@ pub fn compare_protocol_tag_sets(
     }
 }
 
+const BANNED_LEGACY_IDENTS: &[&str] = &[
+    "RepresentationKind",
+    "CacheStatus",
+    "ConversionEvent",
+    "contour_to_voxel",
+    "voxel_to_contour",
+    "voxel_to_mesh",
+    "contour_to_mesh",
+];
+
+const BOUNDARY_ONLY_IDENTS: &[&str] = &["VoxelMask", "ContourSet", "ContourPolygon"];
+
+fn contains_ident(src: &str, ident: &str) -> bool {
+    let bytes = src.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for (idx, _) in src.match_indices(ident) {
+        let left_ok = idx == 0 || !is_word(bytes[idx - 1]);
+        let right = idx + ident.len();
+        let right_ok = right >= bytes.len() || !is_word(bytes[right]);
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether a source file violates SDF-primary canonical boundaries.
+pub fn scan_sdf_boundary_file(rel: &str, src: &str) -> Vec<String> {
+    if rel.starts_with("crates/xtask/src/") {
+        return Vec::new();
+    }
+    let mut errors = Vec::new();
+    for ident in BANNED_LEGACY_IDENTS {
+        if contains_ident(src, ident) {
+            errors.push(format!(
+                "Removed legacy symbol '{ident}' is banned at {rel}"
+            ));
+        }
+    }
+    let is_boundary = rel.starts_with("crates/med-roi/") || rel.starts_with("crates/med-io/");
+    if !is_boundary {
+        for ident in BOUNDARY_ONLY_IDENTS {
+            if contains_ident(src, ident) {
+                errors.push(format!(
+                    "Boundary DTO '{ident}' is quarantined to crates/med-roi and crates/med-io; banned at {rel}"
+                ));
+            }
+        }
+    }
+    errors
+}
+
+fn collect_ext_recursive(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed reading directory {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed reading entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if !SKIP_DIRS.contains(&name) {
+                collect_ext_recursive(&path, exts, out)?;
+            }
+        } else if let Some(ext) = path.extension().and_then(|s| s.to_str())
+            && exts.contains(&ext)
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn check_sdf_boundary_isolation(root: &Path) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut files = Vec::new();
+
+    if let Ok(entries) = fs::read_dir(root.join("crates")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Err(e) = collect_ext_recursive(&path.join("src"), &["rs"], &mut files) {
+                    errors.push(e);
+                }
+                if let Err(e) = collect_ext_recursive(&path.join("tests"), &["rs"], &mut files) {
+                    errors.push(e);
+                }
+            }
+        }
+    }
+    if let Err(e) = collect_ext_recursive(
+        &root.join("apps/desktop/src-tauri/src"),
+        &["rs"],
+        &mut files,
+    ) {
+        errors.push(e);
+    }
+    if let Err(e) = collect_ext_recursive(&root.join("apps/egui/src"), &["rs"], &mut files) {
+        errors.push(e);
+    }
+    if let Ok(entries) = fs::read_dir(root.join("packages")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir()
+                && let Err(e) = collect_ext_recursive(&path.join("src"), &["ts", "tsx"], &mut files)
+            {
+                errors.push(e);
+            }
+        }
+    }
+    if let Err(e) = collect_ext_recursive(&root.join("apps/editor/src"), &["ts", "tsx"], &mut files)
+    {
+        errors.push(e);
+    }
+
+    files.sort();
+    for path in files {
+        let rel = rel_posix(root, &path);
+        match fs::read_to_string(&path) {
+            Ok(src) => errors.extend(scan_sdf_boundary_file(&rel, &src)),
+            Err(e) => errors.push(format!("failed reading {rel}: {e}")),
+        }
+    }
+    errors
+}
+
 fn check_protocol_contracts(root: &Path) -> Vec<String> {
     let mut errors = Vec::new();
 
@@ -913,19 +1014,13 @@ fn check_protocol_contracts(root: &Path) -> Vec<String> {
     let Some(cmd_rs) = read_pair("crates/med-app/src/command.rs", &mut errors) else {
         return errors;
     };
-    let Some(ws_rs) = read_pair("crates/med-vault-types/src/ws.rs", &mut errors) else {
-        return errors;
-    };
     let Some(phantom_rs) = read_pair("crates/med-io/src/phantom.rs", &mut errors) else {
         return errors;
     };
-    let Some(sync_rs) = read_pair("crates/med-vault-types/src/sync.rs", &mut errors) else {
+    let Some(roi_types_rs) = read_pair("crates/med-roi/src/types.rs", &mut errors) else {
         return errors;
     };
     let Some(editor_ts) = read_pair("packages/med-protocol/src/editor.ts", &mut errors) else {
-        return errors;
-    };
-    let Some(vault_ts) = read_pair("packages/med-protocol/src/vault.ts", &mut errors) else {
         return errors;
     };
 
@@ -938,32 +1033,32 @@ fn check_protocol_contracts(root: &Path) -> Vec<String> {
             parse_ts_union_tags(&editor_ts, "EditCommand", true),
         ),
         (
-            "ClientWsMessage",
-            "med-vault-types::ClientWsMessage",
-            parse_rust_enum_wire_tags(&ws_rs, "ClientWsMessage"),
-            "med-protocol::ClientWsMessage",
-            parse_ts_union_tags(&vault_ts, "ClientWsMessage", true),
-        ),
-        (
-            "ServerWsMessage",
-            "med-vault-types::ServerWsMessage",
-            parse_rust_enum_wire_tags(&ws_rs, "ServerWsMessage"),
-            "med-protocol::ServerWsMessage",
-            parse_ts_union_tags(&vault_ts, "ServerWsMessage", true),
-        ),
-        (
-            "PhantomKind(TS)",
+            "PhantomKind",
             "med-io::PhantomKind",
             parse_rust_enum_wire_tags(&phantom_rs, "PhantomKind"),
             "med-protocol::PhantomKind",
             parse_ts_union_tags(&editor_ts, "PhantomKind", false),
         ),
         (
-            "PhantomPreset(Vault)",
-            "med-io::PhantomKind",
-            parse_rust_enum_wire_tags(&phantom_rs, "PhantomKind"),
-            "med-vault-types::PhantomPreset",
-            parse_rust_enum_wire_tags(&sync_rs, "PhantomPreset"),
+            "RoiKind",
+            "med-roi::RoiKind",
+            parse_rust_enum_wire_tags(&roi_types_rs, "RoiKind"),
+            "med-protocol::RoiKind",
+            parse_ts_union_tags(&editor_ts, "RoiKind", false),
+        ),
+        (
+            "BooleanOp",
+            "med-roi::BooleanOp",
+            parse_rust_enum_wire_tags(&roi_types_rs, "BooleanOp"),
+            "med-protocol::BooleanOp",
+            parse_ts_union_tags(&editor_ts, "BooleanOp", false),
+        ),
+        (
+            "RtRoiType",
+            "med-roi::RtRoiType",
+            parse_rust_enum_wire_tags(&roi_types_rs, "RtRoiType"),
+            "med-protocol::RtRoiType",
+            parse_ts_union_tags(&editor_ts, "RtRoiType", false),
         ),
     ];
 
@@ -981,12 +1076,13 @@ fn check_protocol_contracts(root: &Path) -> Vec<String> {
     errors
 }
 
-/// Executes all architecture, JS workspace DAG, protocol contract, hygiene, markdown, and feature-map guardrails.
+/// Executes all architecture, JS workspace DAG, protocol contract, SDF boundary isolation, hygiene, markdown, and feature-map guardrails.
 pub fn run(root: &Path) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     errors.extend(check_cargo_dag(root));
     errors.extend(check_js_workspace_dag(root));
     errors.extend(check_protocol_contracts(root));
+    errors.extend(check_sdf_boundary_isolation(root));
     errors.extend(check_rust_hygiene(root));
     errors.extend(check_markdown_allowlist(root));
     errors.extend(check_feature_map(root));
@@ -1003,7 +1099,7 @@ mod tests {
 
     use super::{
         compare_protocol_tag_sets, parse_rust_enum_wire_tags, parse_ts_union_tags,
-        scan_rust_comments_and_allows, validate_js_package_manifest,
+        scan_rust_comments_and_allows, scan_sdf_boundary_file, validate_js_package_manifest,
     };
 
     #[test]
@@ -1033,26 +1129,68 @@ fn demo<'a>(x: &'a str) -> char {
     }
 
     #[test]
-    fn js_dag_rejects_hub_editor_engine_and_upward_deps() {
-        let bad_hub = json!({
-            "name": "@medcontour/hub",
+    fn js_dag_rejects_upward_and_unknown_deps() {
+        let bad_editor = json!({
+            "name": "@medcontour/editor",
             "dependencies": {
-                "@medcontour/editor-engine": "*",
-                "@tauri-apps/api": "^2.9.1"
+                "@medcontour/vault-client": "*"
             }
         });
-        let hub_errs = validate_js_package_manifest("apps/hub/package.json", &bad_hub);
-        assert_eq!(hub_errs.len(), 2, "got errors: {hub_errs:?}");
+        let ed_errs = validate_js_package_manifest("apps/editor/package.json", &bad_editor);
+        assert_eq!(ed_errs.len(), 1, "got errors: {ed_errs:?}");
 
         let bad_proto = json!({
             "name": "@medcontour/protocol",
             "dependencies": {
-                "@medcontour/vault-client": "*"
+                "@medcontour/editor-engine": "*"
             }
         });
         let proto_errs =
             validate_js_package_manifest("packages/med-protocol/package.json", &bad_proto);
         assert_eq!(proto_errs.len(), 1, "got errors: {proto_errs:?}");
+    }
+
+    #[test]
+    fn sdf_boundary_isolation_enforces_quarantine() {
+        assert!(
+            scan_sdf_boundary_file(
+                "crates/med-roi/src/structure.rs",
+                "pub fn f(_: &VoxelMask, _: &ContourSet) {}"
+            )
+            .is_empty()
+        );
+        assert!(
+            scan_sdf_boundary_file(
+                "crates/med-io/tests/io_roundtrip.rs",
+                "use med_roi::ContourPolygon;"
+            )
+            .is_empty()
+        );
+        assert!(
+            scan_sdf_boundary_file(
+                "crates/med-app/src/session.rs",
+                "let my_VoxelMask_helper = 1;"
+            )
+            .is_empty()
+        );
+
+        let app_errs = scan_sdf_boundary_file(
+            "crates/med-app/src/session.rs",
+            "use med_roi::{VoxelMask, ContourSet};",
+        );
+        assert_eq!(app_errs.len(), 2, "expected 2 errors: {app_errs:?}");
+
+        let ui_errs = scan_sdf_boundary_file(
+            "apps/editor/src/app/App.tsx",
+            "type Kind = RepresentationKind;",
+        );
+        assert_eq!(ui_errs.len(), 1, "expected 1 error: {ui_errs:?}");
+
+        let legacy_errs = scan_sdf_boundary_file(
+            "crates/med-roi/src/types.rs",
+            "pub fn voxel_to_mesh() {} pub struct CacheStatus;",
+        );
+        assert_eq!(legacy_errs.len(), 2, "expected 2 errors: {legacy_errs:?}");
     }
 
     #[test]
@@ -1062,15 +1200,15 @@ fn demo<'a>(x: &'a str) -> char {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DemoMsg {
     Auth { token: String },
-    #[serde(rename = "paint_brush_3d")]
-    PaintBrush3D { radius: f64 },
+    #[serde(rename = "brush_2d")]
+    Brush2D { radius: f64 },
     Ping,
 }
 "#;
         let ts_match = r#"
 export type DemoMsg =
   | { type: "auth"; token: string }
-  | { type: "paint_brush_3d"; radius: number }
+  | { type: "brush_2d"; radius: number }
   | { type: "ping" };
 "#;
         let ts_drift = r#"

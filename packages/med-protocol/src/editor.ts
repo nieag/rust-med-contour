@@ -1,6 +1,6 @@
 export type SlicePlane = "axial" | "coronal" | "sagittal";
 export type PhantomKind = "pelvis" | "thorax" | "calibration";
-export type RepresentationKind = "voxel" | "contour" | "mesh";
+export type RoiKind = "sdf" | "mesh_native";
 export type RtRoiType = "gtv" | "ctv" | "ptv" | "oar" | "external" | "other";
 export type BooleanOp = "union" | "intersect" | "subtract";
 
@@ -34,7 +34,7 @@ export interface ViewState {
   camera_yaw: number;
   camera_pitch: number;
   camera_distance: number;
-  show_voxel_fill: boolean;
+  show_fill: boolean;
   show_contours: boolean;
   show_crosshair: boolean;
   oblique_enabled: boolean;
@@ -43,23 +43,22 @@ export interface ViewState {
   oblique_spin_z_deg: number;
   oblique_offset_mm: number;
   show_sdf_debug?: boolean;
-}
-
-export interface CacheStatus {
-  authoritative: RepresentationKind;
-  generation: number;
-  voxel_fresh: boolean;
-  contour_fresh: boolean;
-  mesh_fresh: boolean;
+  margin_preview_mm?: number;
 }
 
 export interface RoiMetrics {
   volume_cc: number;
-  voxel_count: number;
-  slice_count: number;
-  contour_vertices: number;
-  triangle_count: number;
   surface_area_cm2: number;
+  triangle_count: number;
+  narrow_band_bricks: number;
+  solid_inside_bricks: number;
+}
+
+export interface RoiPerfStats {
+  sdf_edits: number;
+  mesh_rebuilds: number;
+  sdf_active_bricks: number;
+  sdf_solid_bricks: number;
 }
 
 export interface RoiSummary {
@@ -69,10 +68,11 @@ export interface RoiSummary {
   rt_type: RtRoiType;
   visible: boolean;
   opacity: number;
-  authoritative: RepresentationKind;
-  cache_status: CacheStatus;
+  kind: RoiKind;
+  generation: number;
+  mesh_fresh: boolean;
   metrics: RoiMetrics;
-  sdf_active_bricks?: number;
+  perf_stats: RoiPerfStats;
 }
 
 export interface SessionSummary {
@@ -101,29 +101,12 @@ export type EditCommand =
       name: string;
       color: [number, number, number, number];
       rt_type: RtRoiType;
-      backend: RepresentationKind;
+      kind: RoiKind;
     }
   | { type: "delete_roi"; roi_id: number }
   | { type: "set_roi_visibility"; roi_id: number; visible: boolean }
-  | { type: "convert_roi_backend"; roi_id: number; target: RepresentationKind }
   | {
-      type: "paint_brush_3d";
-      roi_id: number;
-      center_lps: [number, number, number];
-      radius_mm: number;
-      erase: boolean;
-    }
-  | {
-      type: "paint_brush_2d";
-      roi_id: number;
-      plane: SlicePlane;
-      slice_index: number;
-      center_lps: [number, number, number];
-      radius_mm: number;
-      erase: boolean;
-    }
-  | {
-      type: "contour_brush_2d";
+      type: "brush_2d";
       roi_id: number;
       plane: SlicePlane;
       slice_index: number;
@@ -131,79 +114,24 @@ export type EditCommand =
       prev_lps: [number, number, number] | null;
       radius_mm: number;
       erase: boolean;
+      slice_lock: boolean;
     }
   | {
-      type: "threshold_roi";
-      roi_id: number;
-      min_hu: number;
-      max_hu: number;
-      bounds_lps: [[number, number, number], [number, number, number]] | null;
-    }
-  | { type: "margin_roi"; roi_id: number; margin_mm: number }
-  | { type: "boolean_roi"; target_roi: number; other_roi: number; op: BooleanOp }
-  | {
-      type: "add_contour_polygon";
-      roi_id: number;
-      slice_index: number;
-      points_lps: [number, number, number][];
-    }
-  | {
-      type: "nudge_contour";
-      roi_id: number;
-      slice_index: number;
-      center_lps: [number, number, number];
-      radius_mm: number;
-      delta_lps: [number, number, number];
-    }
-  | { type: "interpolate_contours"; roi_id: number }
-  | { type: "smooth_mesh"; roi_id: number; iterations: number; lambda: number }
-  | {
-      type: "sculpt_mesh";
-      roi_id: number;
-      center_lps: [number, number, number];
-      radius_mm: number;
-      displacement_mm: number;
-    }
-  | {
-      type: "deform_mesh";
-      roi_id: number;
-      center_lps: [number, number, number];
-      radius_mm: number;
-      delta_lps: [number, number, number];
-    }
-  | { type: "set_window_level"; center: number; width: number }
-  | { type: "set_crosshair"; ijk: [number, number, number] }
-  | { type: "set_camera_3d"; yaw: number; pitch: number; distance: number }
-  | {
-      type: "set_display_flags";
-      show_voxel_fill: boolean;
-      show_contours: boolean;
-      show_crosshair: boolean;
-    }
-  | { type: "set_sdf_debug"; enabled: boolean }
-  | { type: "curvature_smooth_roi"; roi_id: number; iterations: number }
-  | {
-      type: "set_oblique_plane";
-      enabled: boolean;
-      tilt_x_deg: number;
-      tilt_y_deg: number;
-      spin_z_deg: number;
-      offset_mm: number;
-    }
-  | {
-      type: "oblique_contour_brush";
+      type: "oblique_brush";
       roi_id: number;
       frame: PlaneFrame;
       center_lps: [number, number, number];
       prev_lps: [number, number, number] | null;
       radius_mm: number;
       erase: boolean;
+      slice_lock: boolean;
     }
   | {
-      type: "oblique_add_polygon";
+      type: "add_polygon";
       roi_id: number;
       frame: PlaneFrame;
       points_lps: [number, number, number][];
+      erase: boolean;
     }
   | {
       type: "apply_spline";
@@ -212,6 +140,51 @@ export type EditCommand =
       plane: SlicePlane;
       slice_index: number;
       control_points_lps: [number, number, number][];
+    }
+  | {
+      type: "nudge_3d";
+      roi_id: number;
+      center_lps: [number, number, number];
+      prev_lps: [number, number, number];
+      radius_mm: number;
+      erase_override: boolean | null;
+    }
+  | {
+      type: "sculpt_3d";
+      roi_id: number;
+      center_lps: [number, number, number];
+      radius_mm: number;
+      displacement_mm: number;
+    }
+  | { type: "finish_stroke"; roi_id: number }
+  | {
+      type: "threshold_roi";
+      roi_id: number;
+      min_hu: number;
+      max_hu: number;
+      bounds_lps: [[number, number, number], [number, number, number]] | null;
+    }
+  | { type: "margin_roi"; roi_id: number; margin_mm: number }
+  | { type: "boolean_roi"; target_id: number; other_id: number; op: BooleanOp }
+  | { type: "curvature_smooth_roi"; roi_id: number; iterations: number }
+  | { type: "set_window_level"; center: number; width: number }
+  | { type: "set_crosshair"; ijk: [number, number, number] }
+  | { type: "set_camera_3d"; yaw: number; pitch: number; distance: number }
+  | {
+      type: "set_display_flags";
+      show_fill: boolean;
+      show_contours: boolean;
+      show_crosshair: boolean;
+    }
+  | { type: "set_margin_preview"; margin_mm: number }
+  | { type: "set_sdf_debug"; enabled: boolean }
+  | {
+      type: "set_oblique_plane";
+      enabled: boolean;
+      tilt_x_deg: number;
+      tilt_y_deg: number;
+      spin_z_deg: number;
+      offset_mm: number;
     }
   | { type: "undo" }
   | { type: "redo" };

@@ -1,15 +1,15 @@
 export function triggerFileDownload(
   bytes: Uint8Array,
   filename: string,
-  mimeType = "application/octet-stream"
+  mime = "application/octet-stream"
 ): void {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
-  const blob = new Blob([copy], { type: mimeType });
+  const blob = new Blob([copy.buffer], { type: mime });
   const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  a.click();
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
   URL.revokeObjectURL(url);
 }

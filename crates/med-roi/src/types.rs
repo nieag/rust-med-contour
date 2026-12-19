@@ -42,22 +42,20 @@ impl RtRoiType {
     }
 }
 
-/// Authoritative or derived backend representation kind.
+/// Authoritative geometry representation kind for an ROI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RepresentationKind {
-    Voxel,
-    Contour,
-    Mesh,
+pub enum RoiKind {
+    Sdf,
+    MeshNative,
 }
 
-impl RepresentationKind {
+impl RoiKind {
     /// Short uppercase badge label.
     pub fn badge(self) -> &'static str {
         match self {
-            Self::Voxel => "VOXEL",
-            Self::Contour => "CONTOUR",
-            Self::Mesh => "MESH",
+            Self::Sdf => "SDF",
+            Self::MeshNative => "MESH",
         }
     }
 }
@@ -93,31 +91,12 @@ pub enum BooleanOp {
     Subtract,
 }
 
-/// Audit record of a lazy or explicit representation conversion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConversionEvent {
-    pub from: RepresentationKind,
-    pub to: RepresentationKind,
-    pub generation: u64,
-}
-
-/// Freshness state of all three backends for an ROI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CacheStatus {
-    pub authoritative: RepresentationKind,
-    pub generation: u64,
-    pub voxel_fresh: bool,
-    pub contour_fresh: bool,
-    pub mesh_fresh: bool,
-}
-
 /// Quantitative geometry metrics for an ROI.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct RoiMetrics {
     pub volume_cc: f64,
-    pub voxel_count: usize,
-    pub slice_count: usize,
-    pub contour_vertices: usize,
-    pub triangle_count: usize,
     pub surface_area_cm2: f64,
+    pub triangle_count: usize,
+    pub narrow_band_bricks: usize,
+    pub solid_inside_bricks: usize,
 }

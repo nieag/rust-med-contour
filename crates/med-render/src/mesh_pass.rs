@@ -257,7 +257,7 @@ impl MeshPass {
             ];
             let generation = roi.generation;
             let roi_id = roi.id.0;
-            let mesh = roi.ensure_mesh(geom)?;
+            let mesh = roi.ensure_mesh();
             let buffers = if mesh.is_empty() {
                 None
             } else {
@@ -294,12 +294,13 @@ impl MeshPass {
             build_bbox_and_crosshair_lines(geom, vs.crosshair_ijk, vs.show_crosshair);
         let mut front_lines: Vec<[f32; 10]> = Vec::new();
         if vs.show_sdf_debug {
-            for roi in &mut rois.rois {
+            for roi in &rois.rois {
                 if !roi.metadata.visible {
                     continue;
                 }
-                let snap: SdfDebugSnapshot = roi.ensure_sdf_debug_snapshot(geom)?;
-                append_sdf_debug_lines(&snap, &mut back_lines, &mut front_lines);
+                if let Some(snap) = roi.sdf_debug_snapshot() {
+                    append_sdf_debug_lines(&snap, &mut back_lines, &mut front_lines);
+                }
             }
         }
         let back_vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -373,12 +374,7 @@ impl MeshPass {
     }
 }
 
-fn push_wire_box(
-    verts: &mut Vec<[f32; 10]>,
-    bmin: [f32; 3],
-    bmax: [f32; 3],
-    col: [f32; 4],
-) {
+fn push_wire_box(verts: &mut Vec<[f32; 10]>, bmin: [f32; 3], bmax: [f32; 3], col: [f32; 4]) {
     let [x0, y0, z0] = bmin;
     let [x1, y1, z1] = bmax;
     let corners = [

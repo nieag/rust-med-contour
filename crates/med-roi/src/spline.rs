@@ -79,7 +79,11 @@ pub fn sample_open_catmull_rom_2d(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
         let p0 = if i == 0 { phantom_start } else { points[i - 1] };
         let p1 = points[i];
         let p2 = points[i + 1];
-        let p3 = if i + 2 >= n { phantom_end } else { points[i + 2] };
+        let p3 = if i + 2 >= n {
+            phantom_end
+        } else {
+            points[i + 2]
+        };
         let steps = ((dist_2d(p1, p2) / 0.8).ceil() as usize).clamp(4, 24);
         let end_step = if i + 2 == n { steps } else { steps - 1 };
         for s in 0..=end_step {
@@ -190,7 +194,13 @@ fn segment_intersect_2d(
     None
 }
 
-fn extract_spline_subcurve(open: &[[f64; 2]], s_start: f64, s_end: f64, p_start: [f64; 2], p_end: [f64; 2]) -> Vec<[f64; 2]> {
+fn extract_spline_subcurve(
+    open: &[[f64; 2]],
+    s_start: f64,
+    s_end: f64,
+    p_start: [f64; 2],
+    p_end: [f64; 2],
+) -> Vec<[f64; 2]> {
     let mut pts = Vec::new();
     pts.push(p_start);
     let idx_a = (s_start.floor() as isize + 1).max(0) as usize;
@@ -209,7 +219,13 @@ fn extract_spline_subcurve(open: &[[f64; 2]], s_start: f64, s_end: f64, p_start:
     pts
 }
 
-fn extract_loop_arc_forward(loop_pts: &[[f64; 2]], start_edge: usize, start_pt: [f64; 2], end_edge: usize, end_pt: [f64; 2]) -> Vec<[f64; 2]> {
+fn extract_loop_arc_forward(
+    loop_pts: &[[f64; 2]],
+    start_edge: usize,
+    start_pt: [f64; 2],
+    end_edge: usize,
+    end_pt: [f64; 2],
+) -> Vec<[f64; 2]> {
     let n = loop_pts.len();
     let mut out = Vec::new();
     let mut cur = (start_edge + 1) % n;
@@ -232,7 +248,13 @@ fn extract_loop_arc_forward(loop_pts: &[[f64; 2]], start_edge: usize, start_pt: 
     out
 }
 
-fn extract_loop_arc_backward(loop_pts: &[[f64; 2]], start_edge: usize, start_pt: [f64; 2], end_edge: usize, end_pt: [f64; 2]) -> Vec<[f64; 2]> {
+fn extract_loop_arc_backward(
+    loop_pts: &[[f64; 2]],
+    start_edge: usize,
+    start_pt: [f64; 2],
+    end_edge: usize,
+    end_pt: [f64; 2],
+) -> Vec<[f64; 2]> {
     let n = loop_pts.len();
     let mut out = Vec::new();
     let mut cur = start_edge;
@@ -260,14 +282,23 @@ fn extract_loop_arc_backward(loop_pts: &[[f64; 2]], start_edge: usize, start_pt:
     out
 }
 
-fn offset_arc_vertices(arc: &[[f64; 2]], reference_loop: &[[f64; 2]], outward: bool, dist_mm: f64) -> Vec<[f64; 2]> {
+fn offset_arc_vertices(
+    arc: &[[f64; 2]],
+    reference_loop: &[[f64; 2]],
+    outward: bool,
+    dist_mm: f64,
+) -> Vec<[f64; 2]> {
     if arc.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(arc.len());
     for (idx, &p) in arc.iter().enumerate() {
         let prev = if idx == 0 { p } else { arc[idx - 1] };
-        let next = if idx + 1 >= arc.len() { p } else { arc[idx + 1] };
+        let next = if idx + 1 >= arc.len() {
+            p
+        } else {
+            arc[idx + 1]
+        };
         let tangent = [next[0] - prev[0], next[1] - prev[1]];
         let len = (tangent[0] * tangent[0] + tangent[1] * tangent[1]).sqrt();
         let n_cand = if len > 1e-6 {
@@ -298,8 +329,10 @@ fn build_arc_clip_polygon(
     outward_offset: bool,
     offset_mm: f64,
 ) -> Option<Vec<[f64; 2]>> {
-    let arc_fwd = extract_loop_arc_forward(loop_pts, last.edge_idx, last.pt, first.edge_idx, first.pt);
-    let arc_bwd = extract_loop_arc_backward(loop_pts, last.edge_idx, last.pt, first.edge_idx, first.pt);
+    let arc_fwd =
+        extract_loop_arc_forward(loop_pts, last.edge_idx, last.pt, first.edge_idx, first.pt);
+    let arc_bwd =
+        extract_loop_arc_backward(loop_pts, last.edge_idx, last.pt, first.edge_idx, first.pt);
 
     let mut poly_a = s_mid.to_vec();
     poly_a.extend_from_slice(&arc_fwd);
@@ -362,10 +395,7 @@ pub fn resolve_spline_edit_2d(
                 let d = loop_pts[(e_idx + 1) % loop_pts.len()];
                 if let Some((t_seg, u_edge, pt)) = segment_intersect_2d(a, b, c, d) {
                     let s_param = seg_i as f64 + t_seg;
-                    if by_loop[l_idx]
-                        .iter()
-                        .all(|prev| dist_2d(prev.pt, pt) > 0.1)
-                    {
+                    if by_loop[l_idx].iter().all(|prev| dist_2d(prev.pt, pt) > 0.1) {
                         by_loop[l_idx].push(SegCrossing {
                             loop_idx: l_idx,
                             s_param,
@@ -384,11 +414,7 @@ pub fn resolve_spline_edit_2d(
         if list.len() < 2 {
             continue;
         }
-        list.sort_by(|x, y| {
-            x.s_param
-                .partial_cmp(&y.s_param)
-                .unwrap_or(Ordering::Equal)
-        });
+        list.sort_by(|x, y| x.s_param.partial_cmp(&y.s_param).unwrap_or(Ordering::Equal));
         let first = list[0];
         let last = list[list.len() - 1];
         let _ = (first.loop_idx, first.u_edge);
@@ -433,7 +459,9 @@ pub fn resolve_spline_edit_2d(
     }
 
     if ctrl.len() >= 3 {
-        let all_in = ctrl.iter().all(|&p| point_in_loops_2d(p, existing_loops_uv));
+        let all_in = ctrl
+            .iter()
+            .all(|&p| point_in_loops_2d(p, existing_loops_uv));
         return Some(SplineEditOp {
             polygon_uv: sample_closed_catmull_rom_2d(&ctrl),
             erase: all_in,

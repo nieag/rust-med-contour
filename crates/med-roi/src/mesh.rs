@@ -38,7 +38,7 @@ impl TriangleMesh {
         self.normals.clear();
         self.normals.resize(self.positions.len(), [0.0, 0.0, 0.0]);
 
-        for tri in self.indices.chunks_exact(3) {
+        for tri in self.indices.as_chunks::<3>().0 {
             let i0 = tri[0] as usize;
             let i1 = tri[1] as usize;
             let i2 = tri[2] as usize;
@@ -73,7 +73,7 @@ impl TriangleMesh {
     /// Signed enclosed volume in cubic centimeters (positive for outward-facing CCW triangles).
     pub fn signed_volume_cc(&self) -> f64 {
         let mut sum = 0.0_f64;
-        for tri in self.indices.chunks_exact(3) {
+        for tri in self.indices.as_chunks::<3>().0 {
             let i0 = tri[0] as usize;
             let i1 = tri[1] as usize;
             let i2 = tri[2] as usize;
@@ -97,7 +97,7 @@ impl TriangleMesh {
     /// Ensures positive signed volume (outward normals) by flipping winding if negative.
     pub fn ensure_outward_winding(&mut self) {
         if self.signed_volume_cc() < 0.0 {
-            for tri in self.indices.chunks_exact_mut(3) {
+            for tri in self.indices.as_chunks_mut::<3>().0 {
                 tri.swap(1, 2);
             }
         }
@@ -106,7 +106,7 @@ impl TriangleMesh {
     /// Total triangle surface area in square centimeters.
     pub fn surface_area_cm2(&self) -> f64 {
         let mut area_mm2 = 0.0_f64;
-        for tri in self.indices.chunks_exact(3) {
+        for tri in self.indices.as_chunks::<3>().0 {
             let i0 = tri[0] as usize;
             let i1 = tri[1] as usize;
             let i2 = tri[2] as usize;
@@ -147,7 +147,7 @@ impl TriangleMesh {
         }
         let n = self.positions.len();
         let mut neighbors: Vec<HashSet<usize>> = vec![HashSet::new(); n];
-        for tri in self.indices.chunks_exact(3) {
+        for tri in self.indices.as_chunks::<3>().0 {
             let a = tri[0] as usize;
             let b = tri[1] as usize;
             let c = tri[2] as usize;
@@ -244,7 +244,7 @@ impl TriangleMesh {
         let edge_key = |u: u32, v: u32| -> (u32, u32) { if u < v { (u, v) } else { (v, u) } };
         let mut edge_mid: HashMap<(u32, u32), u32> = HashMap::new();
 
-        for tri in self.indices.chunks_exact(3) {
+        for tri in self.indices.as_chunks::<3>().0 {
             let edges = [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])];
             for (u, v) in edges {
                 let ui = u as usize;
@@ -276,7 +276,7 @@ impl TriangleMesh {
 
         let mut new_indices = Vec::with_capacity(self.indices.len() + edge_mid.len() * 6);
         let n_after = self.positions.len();
-        for tri in self.indices.chunks_exact(3) {
+        for tri in self.indices.as_chunks::<3>().0 {
             let a = tri[0];
             let b = tri[1];
             let c = tri[2];
@@ -315,7 +315,7 @@ impl TriangleMesh {
 
         let new_count = n_after - n_orig;
         let mut new_nbrs: Vec<Vec<usize>> = vec![Vec::new(); new_count];
-        for tri in self.indices.chunks_exact(3) {
+        for tri in self.indices.as_chunks::<3>().0 {
             for idx in 0..3 {
                 let v = tri[idx] as usize;
                 if v >= n_orig && v < n_after {
@@ -361,7 +361,7 @@ impl TriangleMesh {
         for n in &self.normals {
             let _ = writeln!(out, "vn {:.4} {:.4} {:.4}", n[0], n[1], n[2]);
         }
-        for tri in self.indices.chunks_exact(3) {
+        for tri in self.indices.as_chunks::<3>().0 {
             let _ = writeln!(
                 out,
                 "f {}//{} {}//{} {}//{}",

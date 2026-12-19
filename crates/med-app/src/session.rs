@@ -1,21 +1,18 @@
 use serde::{Deserialize, Serialize};
 
-use med_core::{ImageVolume, MedError, PlaneFrame, Result, WindowLevel};
+use med_core::{ImageVolume, PlaneFrame, Result};
 use med_io::{
     PhantomKind, generate_phantom, read_dicom_ct_slices_bytes, read_nifti_bytes,
     read_rtstruct_bytes, write_nifti_gz_bytes, write_rtstruct_bytes,
 };
 use med_render::ViewState;
-use med_roi::{
-    CacheStatus, ContourBrushStroke, ObliqueBrushStroke, RepresentationKind, RoiId, RoiMetadata,
-    RoiMetrics, RoiSet, RtRoiType, VoxelMask,
-};
+use med_roi::{RoiId, RoiKind, RoiMetadata, RoiMetrics, RoiPerfStats, RoiSet, RtRoiType};
 
 use crate::command::EditCommand;
 
-const MAX_UNDO_DEPTH: usize = 32;
+const MAX_UNDO_HISTORY: usize = 32;
 
-/// Summary of the loaded `ImageVolume` for UI / CLI / MCP inspection.
+/// Summary of the currently loaded CT/MR volume.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VolumeSummary {
     pub modality: String,
@@ -26,7 +23,7 @@ pub struct VolumeSummary {
     pub hu_range: (f32, f32),
 }
 
-/// Summary of one ROI including authoritative backend, cache freshness, and metrics.
+/// Summary of one ROI including canonical representation kind, lazy mesh freshness, and metrics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoiSummary {
     pub id: RoiId,
@@ -35,14 +32,14 @@ pub struct RoiSummary {
     pub rt_type: RtRoiType,
     pub visible: bool,
     pub opacity: f32,
-    pub authoritative: RepresentationKind,
-    pub cache_status: CacheStatus,
+    pub kind: RoiKind,
+    pub generation: u64,
+    pub mesh_fresh: bool,
     pub metrics: RoiMetrics,
-    #[serde(default)]
-    pub sdf_active_bricks: usize,
+    pub perf_stats: RoiPerfStats,
 }
 
-/// Complete serializable snapshot of the active workbench session.
+/// Complete serializable summary returned after loading, exporting, or dispatching commands.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub volume: VolumeSummary,
@@ -53,7 +50,7 @@ pub struct SessionSummary {
     pub last_created_roi_id: Option<RoiId>,
 }
 
-/// Stateful medical contouring workbench session shared by native, web, CLI, and MCP.
+/// Authoritative in-memory workspace state with SDF-primary ROIs and deterministic command dispatch.
 #[derive(Debug, Clone)]
 pub struct WorkspaceSession {
     pub volume: ImageVolume,
@@ -67,37 +64,19 @@ pub struct WorkspaceSession {
 }
 
 impl WorkspaceSession {
-    /// Creates a new session initialized with a synthetic phantom.
+    /// Initializes a workspace from a synthetic phantom volume and reference SDF/mesh-native ROIs.
     pub fn from_phantom(kind: PhantomKind) -> Result<Self> {
         let (volume, rois) = generate_phantom(kind)?;
-        let hu_range = volume.min_max_hu();
-        let mut view_state = ViewState::for_volume(&volume);
-        if kind == PhantomKind::Pelvis {
-            view_state.crosshair_ijk = [64, 62, 30];
-            view_state.camera_distance = 310.0;
-        } else if kind == PhantomKind::Thorax {
-            view_state.window_level = WindowLevel::new(-250.0, 1400.0);
-            view_state.crosshair_ijk = [86, 62, 35];
-            view_state.camera_distance = 380.0;
-        } else {
-            view_state.camera_distance = 260.0;
-        }
-        Ok(Self {
-            volume,
-            hu_range,
-            rois,
-            view_state,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            command_log: Vec::new(),
-            last_created_roi_id: None,
-        })
+        let mut session = Self::from_volume(volume, rois);
+        session.last_created_roi_id = session.rois.rois.first().map(|r| r.id);
+        Ok(session)
     }
 
-    /// Creates a session from an explicit volume and optional ROI set.
+    /// Initializes a workspace from an image volume and ROI set.
     pub fn from_volume(volume: ImageVolume, rois: RoiSet) -> Self {
-        let hu_range = volume.min_max_hu();
+        let hu_range = compute_hu_range(&volume.voxels);
         let view_state = ViewState::for_volume(&volume);
+        let last_created_roi_id = rois.rois.first().map(|r| r.id);
         Self {
             volume,
             hu_range,
@@ -106,217 +85,48 @@ impl WorkspaceSession {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             command_log: Vec::new(),
-            last_created_roi_id: None,
+            last_created_roi_id,
         }
     }
 
-    fn push_undo(&mut self) {
-        if self.undo_stack.len() >= MAX_UNDO_DEPTH {
-            self.undo_stack.remove(0);
-        }
-        let mut snap = self.rois.clone();
-        snap.strip_transient_caches();
-        self.undo_stack.push(snap);
-        self.redo_stack.clear();
-    }
-
-    /// Executes an `EditCommand`, updating undo/redo history and returning a `SessionSummary`.
+    /// Dispatches one serializable edit or view command and returns the updated summary.
     pub fn dispatch(&mut self, cmd: EditCommand) -> Result<SessionSummary> {
-        let geom = self.volume.geometry.clone();
         match &cmd {
             EditCommand::LoadPhantom { kind } => {
                 *self = Self::from_phantom(*kind)?;
-                return self.summary();
             }
-            EditCommand::CreateRoi {
-                name,
-                color,
-                rt_type,
-                backend,
-            } => {
-                self.push_undo();
-                let id = self.rois.create_empty(
-                    RoiMetadata::new(name.clone(), *color, *rt_type),
-                    *backend,
-                    &geom,
-                )?;
-                self.last_created_roi_id = Some(id);
-            }
-            EditCommand::DeleteRoi { roi_id } => {
-                self.push_undo();
-                self.rois.remove(*roi_id)?;
-            }
-            EditCommand::SetRoiVisibility { roi_id, visible } => {
-                let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.metadata.visible = *visible;
-            }
-            EditCommand::ConvertRoiBackend { roi_id, target } => {
-                self.push_undo();
-                let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.convert_authoritative(&geom, *target)?;
-            }
-            EditCommand::PaintBrush3D {
-                roi_id,
-                center_lps,
-                radius_mm,
-                erase,
-            } => {
-                self.push_undo();
-                let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.mutate_voxel(&geom, |mask| {
-                    mask.paint_sphere_lps(*center_lps, *radius_mm, !*erase);
-                    Ok(())
-                })?;
-            }
-            EditCommand::PaintBrush2D {
-                roi_id,
-                plane,
-                slice_index,
-                center_lps,
-                radius_mm,
-                erase,
-            } => {
-                self.push_undo();
-                let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.mutate_voxel(&geom, |mask| {
-                    mask.paint_circle_on_plane(
-                        *plane,
-                        *slice_index,
-                        *center_lps,
-                        *radius_mm,
-                        !*erase,
-                    );
-                    Ok(())
-                })?;
-            }
-            EditCommand::ContourBrush2D {
-                roi_id,
-                plane,
-                slice_index,
-                center_lps,
-                prev_lps,
-                radius_mm,
-                erase,
-            } => {
-                self.push_undo();
-                let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.apply_orthogonal_brush(
-                    &geom,
-                    ContourBrushStroke {
-                        plane: *plane,
-                        slice_index: *slice_index,
-                        center_lps: *center_lps,
-                        prev_lps: *prev_lps,
-                        radius_mm: *radius_mm,
-                        erase: *erase,
-                    },
-                )?;
-            }
-            EditCommand::ThresholdRoi {
-                roi_id,
-                min_hu,
-                max_hu,
-                bounds_lps,
-            } => {
-                self.push_undo();
-                let new_mask =
-                    VoxelMask::from_threshold(&self.volume, *min_hu, *max_hu, *bounds_lps)?;
-                let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.mutate_voxel(&geom, |mask| {
-                    *mask = new_mask;
-                    Ok(())
-                })?;
-            }
-            EditCommand::MarginRoi { roi_id, margin_mm } => {
-                self.push_undo();
-                let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.apply_margin_mm(&geom, *margin_mm)?;
-            }
-            EditCommand::BooleanRoi {
-                target_roi,
-                other_roi,
-                op,
-            } => {
-                self.push_undo();
-                self.rois.boolean_op(&geom, *target_roi, *other_roi, *op)?;
-            }
-            EditCommand::AddContourPolygon {
-                roi_id,
-                slice_index,
-                points_lps,
-            } => {
-                if points_lps.len() < 3 {
-                    return Err(MedError::InvalidRoi(
-                        "polygon requires at least 3 LPS points".into(),
-                    ));
+            EditCommand::Undo => {
+                if let Some(prev) = self.undo_stack.pop() {
+                    let mut current = std::mem::replace(&mut self.rois, prev);
+                    current.strip_transient_caches();
+                    self.redo_stack.push(current);
                 }
-                self.push_undo();
-                let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.apply_orthogonal_polygon(&geom, *slice_index, points_lps.clone())?;
             }
-            EditCommand::NudgeContour {
-                roi_id,
-                slice_index,
-                center_lps,
-                radius_mm,
-                delta_lps,
-            } => {
-                self.push_undo();
-                let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.mutate_contour(&geom, |contours| {
-                    contours.nudge(&geom, *slice_index, *center_lps, *radius_mm, *delta_lps);
-                    Ok(())
-                })?;
+            EditCommand::Redo => {
+                if let Some(next) = self.redo_stack.pop() {
+                    let mut current = std::mem::replace(&mut self.rois, next);
+                    current.strip_transient_caches();
+                    self.undo_stack.push(current);
+                }
             }
-            EditCommand::InterpolateContours { roi_id } => {
-                self.push_undo();
+            EditCommand::FinishStroke { roi_id } => {
                 let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.mutate_contour(&geom, |contours| {
-                    contours.interpolate_slices(&geom);
-                    Ok(())
-                })?;
-            }
-            EditCommand::SmoothMesh {
-                roi_id,
-                iterations,
-                lambda,
-            } => {
-                self.push_undo();
-                let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.mutate_mesh(&geom, |mesh| {
-                    let mu = -(*lambda + 0.03);
-                    mesh.taubin_smooth(*iterations, *lambda, mu);
-                    Ok(())
-                })?;
-            }
-            EditCommand::SculptMesh {
-                roi_id,
-                center_lps,
-                radius_mm,
-                displacement_mm,
-            } => {
-                self.push_undo();
-                let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.apply_sculpt_3d(&geom, *center_lps, *radius_mm, *displacement_mm >= 0.0)?;
-            }
-            EditCommand::DeformMesh {
-                roi_id,
-                center_lps,
-                radius_mm,
-                delta_lps,
-            } => {
-                self.push_undo();
-                let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.apply_nudge_3d(&geom, *center_lps, *radius_mm, *delta_lps)?;
+                let _ = roi.finish_stroke();
             }
             EditCommand::SetWindowLevel { center, width } => {
-                self.view_state.window_level = WindowLevel::new(*center, *width);
+                if center.is_finite() {
+                    self.view_state.window_level.center = *center;
+                }
+                if width.is_finite() {
+                    self.view_state.window_level.width = width.max(1.0);
+                }
             }
             EditCommand::SetCrosshair { ijk } => {
+                let dims = self.volume.geometry.dims;
                 self.view_state.crosshair_ijk = [
-                    ijk[0].min(geom.dims[0] - 1),
-                    ijk[1].min(geom.dims[1] - 1),
-                    ijk[2].min(geom.dims[2] - 1),
+                    ijk[0].min(dims[0].saturating_sub(1)),
+                    ijk[1].min(dims[1].saturating_sub(1)),
+                    ijk[2].min(dims[2].saturating_sub(1)),
                 ];
             }
             EditCommand::SetCamera3D {
@@ -324,26 +134,34 @@ impl WorkspaceSession {
                 pitch,
                 distance,
             } => {
-                self.view_state.camera_yaw = *yaw;
-                self.view_state.camera_pitch = pitch.clamp(-1.45, 1.45);
-                self.view_state.camera_distance = distance.clamp(60.0, 1200.0);
+                if yaw.is_finite() {
+                    self.view_state.camera_yaw = *yaw;
+                }
+                if pitch.is_finite() {
+                    self.view_state.camera_pitch = pitch.clamp(-1.45, 1.45);
+                }
+                if distance.is_finite() {
+                    self.view_state.camera_distance = distance.clamp(40.0, 1500.0);
+                }
             }
             EditCommand::SetDisplayFlags {
-                show_voxel_fill,
+                show_fill,
                 show_contours,
                 show_crosshair,
             } => {
-                self.view_state.show_voxel_fill = *show_voxel_fill;
+                self.view_state.show_fill = *show_fill;
                 self.view_state.show_contours = *show_contours;
                 self.view_state.show_crosshair = *show_crosshair;
             }
+            EditCommand::SetMarginPreview { margin_mm } => {
+                self.view_state.margin_preview_mm = if margin_mm.is_finite() {
+                    margin_mm.clamp(-4.0, 4.0)
+                } else {
+                    0.0
+                };
+            }
             EditCommand::SetSdfDebug { enabled } => {
                 self.view_state.show_sdf_debug = *enabled;
-            }
-            EditCommand::CurvatureSmoothRoi { roi_id, iterations } => {
-                self.push_undo();
-                let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.apply_curvature_smooth(&geom, (*iterations).clamp(1, 20))?;
             }
             EditCommand::SetObliquePlane {
                 enabled,
@@ -353,45 +171,106 @@ impl WorkspaceSession {
                 offset_mm,
             } => {
                 self.view_state.oblique_enabled = *enabled;
-                self.view_state.oblique_tilt_x_deg = tilt_x_deg.clamp(-90.0, 90.0);
-                self.view_state.oblique_tilt_y_deg = tilt_y_deg.clamp(-90.0, 90.0);
-                self.view_state.oblique_spin_z_deg = spin_z_deg.clamp(-180.0, 180.0);
-                self.view_state.oblique_offset_mm = offset_mm.clamp(-250.0, 250.0);
+                if tilt_x_deg.is_finite() {
+                    self.view_state.oblique_tilt_x_deg = tilt_x_deg.clamp(-85.0, 85.0);
+                }
+                if tilt_y_deg.is_finite() {
+                    self.view_state.oblique_tilt_y_deg = tilt_y_deg.clamp(-85.0, 85.0);
+                }
+                if spin_z_deg.is_finite() {
+                    self.view_state.oblique_spin_z_deg = spin_z_deg.clamp(-180.0, 180.0);
+                }
+                if offset_mm.is_finite() {
+                    self.view_state.oblique_offset_mm = offset_mm.clamp(-250.0, 250.0);
+                }
             }
-            EditCommand::ObliqueContourBrush {
+            _ => {
+                let mut snapshot = self.rois.clone();
+                snapshot.strip_transient_caches();
+                self.apply_undoable_command(&cmd)?;
+                if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+                    self.undo_stack.remove(0);
+                }
+                self.undo_stack.push(snapshot);
+                self.redo_stack.clear();
+            }
+        }
+
+        self.command_log.push(cmd);
+        self.summary()
+    }
+
+    fn apply_undoable_command(&mut self, cmd: &EditCommand) -> Result<()> {
+        match cmd {
+            EditCommand::CreateRoi {
+                name,
+                color,
+                rt_type,
+                kind,
+            } => {
+                let meta = RoiMetadata::new(name.clone(), *color, *rt_type);
+                let id = self.rois.create_empty(meta, *kind);
+                self.last_created_roi_id = Some(id);
+            }
+            EditCommand::DeleteRoi { roi_id } => {
+                self.rois.remove(*roi_id)?;
+                if self.last_created_roi_id == Some(*roi_id) {
+                    self.last_created_roi_id = self.rois.rois.last().map(|r| r.id);
+                }
+            }
+            EditCommand::SetRoiVisibility { roi_id, visible } => {
+                let roi = self.rois.get_mut_or_err(*roi_id)?;
+                roi.metadata.visible = *visible;
+            }
+            EditCommand::Brush2D {
+                roi_id,
+                plane,
+                slice_index,
+                center_lps,
+                prev_lps,
+                radius_mm,
+                erase,
+                slice_lock,
+            } => {
+                let frame =
+                    PlaneFrame::from_orthogonal(&self.volume.geometry, *plane, *slice_index);
+                let roi = self.rois.get_mut_or_err(*roi_id)?;
+                roi.apply_brush_on_frame(
+                    &frame,
+                    prev_lps.unwrap_or(*center_lps),
+                    *center_lps,
+                    *radius_mm,
+                    *erase,
+                    *slice_lock,
+                )?;
+            }
+            EditCommand::ObliqueBrush {
                 roi_id,
                 frame,
                 center_lps,
                 prev_lps,
                 radius_mm,
                 erase,
+                slice_lock,
             } => {
-                self.push_undo();
                 let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.apply_oblique_brush(
-                    &geom,
-                    ObliqueBrushStroke {
-                        frame: *frame,
-                        center_lps: *center_lps,
-                        prev_lps: *prev_lps,
-                        radius_mm: *radius_mm,
-                        erase: *erase,
-                    },
+                roi.apply_brush_on_frame(
+                    frame,
+                    prev_lps.unwrap_or(*center_lps),
+                    *center_lps,
+                    *radius_mm,
+                    *erase,
+                    *slice_lock,
                 )?;
             }
-            EditCommand::ObliqueAddPolygon {
+            EditCommand::AddPolygon {
                 roi_id,
                 frame,
                 points_lps,
+                erase,
             } => {
-                if points_lps.len() < 3 {
-                    return Err(MedError::InvalidRoi(
-                        "polygon requires at least 3 LPS points".into(),
-                    ));
-                }
-                self.push_undo();
                 let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.apply_oblique_polygon(&geom, frame, points_lps.clone())?;
+                roi.apply_polygon_on_frame(frame, points_lps, *erase)?;
             }
             EditCommand::ApplySpline {
                 roi_id,
@@ -400,49 +279,66 @@ impl WorkspaceSession {
                 slice_index,
                 control_points_lps,
             } => {
-                if control_points_lps.len() < 2 {
-                    return Err(MedError::InvalidRoi(
-                        "spline requires at least 2 control points".into(),
-                    ));
-                }
-                let active_frame =
-                    frame.unwrap_or_else(|| PlaneFrame::from_orthogonal(&geom, *plane, *slice_index));
-                self.push_undo();
+                let resolved = frame.unwrap_or_else(|| {
+                    PlaneFrame::from_orthogonal(&self.volume.geometry, *plane, *slice_index)
+                });
                 let roi = self.rois.get_mut_or_err(*roi_id)?;
-                roi.apply_spline_edit(&geom, &active_frame, control_points_lps)?;
+                roi.apply_spline_on_frame(&resolved, control_points_lps)?;
             }
-            EditCommand::Undo => {
-                let prev = self
-                    .undo_stack
-                    .pop()
-                    .ok_or_else(|| MedError::Command("nothing to undo".into()))?;
-                let mut snap = self.rois.clone();
-                snap.strip_transient_caches();
-                self.redo_stack.push(snap);
-                self.rois = prev;
+            EditCommand::Nudge3D {
+                roi_id,
+                center_lps,
+                prev_lps,
+                radius_mm,
+                erase_override,
+            } => {
+                let roi = self.rois.get_mut_or_err(*roi_id)?;
+                roi.apply_nudge_3d(*prev_lps, *center_lps, *radius_mm, *erase_override)?;
             }
-            EditCommand::Redo => {
-                let next = self
-                    .redo_stack
-                    .pop()
-                    .ok_or_else(|| MedError::Command("nothing to redo".into()))?;
-                let mut snap = self.rois.clone();
-                snap.strip_transient_caches();
-                self.undo_stack.push(snap);
-                self.rois = next;
+            EditCommand::Sculpt3D {
+                roi_id,
+                center_lps,
+                radius_mm,
+                displacement_mm,
+            } => {
+                let roi = self.rois.get_mut_or_err(*roi_id)?;
+                roi.apply_sculpt_3d(*center_lps, *radius_mm, *displacement_mm)?;
             }
+            EditCommand::ThresholdRoi {
+                roi_id,
+                min_hu,
+                max_hu,
+                bounds_lps,
+            } => {
+                let roi = self.rois.get_mut_or_err(*roi_id)?;
+                roi.replace_with_threshold(&self.volume, *min_hu, *max_hu, *bounds_lps)?;
+            }
+            EditCommand::MarginRoi { roi_id, margin_mm } => {
+                let roi = self.rois.get_mut_or_err(*roi_id)?;
+                roi.apply_margin_mm(*margin_mm)?;
+            }
+            EditCommand::BooleanRoi {
+                target_id,
+                other_id,
+                op,
+            } => {
+                self.rois.boolean_op(*target_id, *other_id, *op)?;
+            }
+            EditCommand::CurvatureSmoothRoi { roi_id, iterations } => {
+                let roi = self.rois.get_mut_or_err(*roi_id)?;
+                roi.apply_curvature_smooth(*iterations)?;
+            }
+            _ => {}
         }
-        self.command_log.push(cmd);
-        self.summary()
+        Ok(())
     }
 
-    /// Computes full session summary (ensuring ROI metrics caches as needed).
+    /// Computes a full serializable snapshot of the workspace summary without forcing lazy mesh builds.
     pub fn summary(&mut self) -> Result<SessionSummary> {
-        let geom = &self.volume.geometry;
         let mut roi_summaries = Vec::with_capacity(self.rois.rois.len());
         for roi in &mut self.rois.rois {
-            let metrics = roi.metrics(geom)?;
-            let perf = roi.perf_stats();
+            let mesh_fresh = roi.is_mesh_fresh();
+            let metrics = roi.ensure_metrics();
             roi_summaries.push(RoiSummary {
                 id: roi.id,
                 name: roi.metadata.name.clone(),
@@ -450,10 +346,11 @@ impl WorkspaceSession {
                 rt_type: roi.metadata.rt_type,
                 visible: roi.metadata.visible,
                 opacity: roi.metadata.opacity,
-                authoritative: roi.authoritative,
-                cache_status: roi.cache_status(),
+                kind: roi.kind(),
+                generation: roi.generation,
+                mesh_fresh,
                 metrics,
-                sdf_active_bricks: perf.sdf_active_bricks,
+                perf_stats: roi.perf_stats(),
             });
         }
         Ok(SessionSummary {
@@ -473,30 +370,58 @@ impl WorkspaceSession {
         })
     }
 
+    /// Replaces the active volume from NIfTI bytes (clearing existing ROIs) and returns the summary.
     pub fn load_nifti_bytes(&mut self, bytes: &[u8]) -> Result<SessionSummary> {
-        let volume = read_nifti_bytes(bytes)?;
-        *self = Self::from_volume(volume, RoiSet::new());
+        let vol = read_nifti_bytes(bytes)?;
+        *self = Self::from_volume(vol, RoiSet::new());
         self.summary()
     }
 
+    /// Serializes the loaded image volume as compressed `.nii.gz` bytes.
     pub fn export_nifti_gz_bytes(&self) -> Result<Vec<u8>> {
         write_nifti_gz_bytes(&self.volume)
     }
 
+    /// Imports an RTSTRUCT file at the I/O boundary, converting contour polygons into canonical SDF ROIs.
     pub fn load_rtstruct_bytes(&mut self, bytes: &[u8]) -> Result<SessionSummary> {
-        let rois = read_rtstruct_bytes(bytes, &self.volume.geometry)?;
-        self.push_undo();
-        self.rois = rois;
+        let imported = read_rtstruct_bytes(bytes, &self.volume.geometry)?;
+        let mut snapshot = self.rois.clone();
+        snapshot.strip_transient_caches();
+        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(snapshot);
+        self.redo_stack.clear();
+        self.rois = imported;
+        self.last_created_roi_id = self.rois.rois.last().map(|r| r.id);
         self.summary()
     }
 
+    /// Exports the active ROI set as a DICOM RTSTRUCT by slicing canonical SDF/mesh-native structures on demand.
     pub fn export_rtstruct_bytes(&mut self) -> Result<Vec<u8>> {
         write_rtstruct_bytes(&self.volume, &mut self.rois)
     }
 
+    /// Replaces the active volume from raw DICOM CT slice files and clears existing ROIs.
     pub fn load_dicom_ct_slices_bytes(&mut self, slices: &[&[u8]]) -> Result<SessionSummary> {
-        let volume = read_dicom_ct_slices_bytes(slices)?;
-        *self = Self::from_volume(volume, RoiSet::new());
+        let vol = read_dicom_ct_slices_bytes(slices)?;
+        *self = Self::from_volume(vol, RoiSet::new());
         self.summary()
+    }
+}
+
+fn compute_hu_range(hu: &[f32]) -> (f32, f32) {
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in hu {
+        if v.is_finite() {
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+    }
+    if min_v.is_finite() && max_v.is_finite() {
+        (min_v, max_v)
+    } else {
+        (-1000.0, 1000.0)
     }
 }

@@ -9,9 +9,7 @@ use med_app::{EditCommand, SessionSummary, WorkspaceSession};
 use med_core::{PlaneFrame, SlicePlane};
 use med_io::PhantomKind;
 use med_render::{GpuContext, RenderSurfaceDesc, ViewportRenderer, ViewportTarget};
-use med_roi::{
-    BooleanOp, RepresentationKind, RoiId, RtRoiType, SdfDebugBoxKind, sample_open_catmull_rom_2d,
-};
+use med_roi::{BooleanOp, RoiId, RoiKind, RtRoiType, SdfDebugBoxKind, sample_open_catmull_rom_2d};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolMode {
@@ -70,6 +68,7 @@ struct MedEguiApp {
     phantom: PhantomKind,
     tool: ToolMode,
     brush_radius_mm: f64,
+    slice_lock: bool,
     margin_mm: f64,
     boolean_other_id: Option<RoiId>,
     last_edit_ms: f64,
@@ -160,6 +159,7 @@ impl MedEguiApp {
             phantom: PhantomKind::Pelvis,
             tool: ToolMode::Crosshair,
             brush_radius_mm: 12.0,
+            slice_lock: false,
             margin_mm: 5.0,
             boolean_other_id,
             last_edit_ms: 0.0,
@@ -361,13 +361,14 @@ impl MedEguiApp {
                     self.drag.last_oblique_origin = Some(ob_key);
                     self.drag.last_plane = None;
                     self.drag.last_slice = None;
-                    self.dispatch(EditCommand::ObliqueContourBrush {
+                    self.dispatch(EditCommand::ObliqueBrush {
                         roi_id,
                         frame: ob_frame,
                         center_lps: pick.lps,
                         prev_lps,
                         radius_mm: self.brush_radius_mm,
                         erase,
+                        slice_lock: self.slice_lock,
                     });
                     return;
                 }
@@ -386,7 +387,7 @@ impl MedEguiApp {
                 self.drag.last_plane = Some(pick.plane);
                 self.drag.last_slice = Some(pick.slice_index);
                 self.drag.last_oblique_origin = None;
-                self.dispatch(EditCommand::ContourBrush2D {
+                self.dispatch(EditCommand::Brush2D {
                     roi_id,
                     plane: pick.plane,
                     slice_index: pick.slice_index,
@@ -394,6 +395,7 @@ impl MedEguiApp {
                     prev_lps,
                     radius_mm: self.brush_radius_mm,
                     erase,
+                    slice_lock: self.slice_lock,
                 });
             }
             ToolMode::Deform => {
@@ -422,11 +424,12 @@ impl MedEguiApp {
                     let dz = pick.lps[2] - prev[2];
                     if (dx * dx + dy * dy + dz * dz).sqrt() >= 0.2 {
                         self.drag.last_lps = Some(pick.lps);
-                        self.dispatch(EditCommand::DeformMesh {
+                        self.dispatch(EditCommand::Nudge3D {
                             roi_id,
-                            center_lps: [prev[0] as f32, prev[1] as f32, prev[2] as f32],
-                            radius_mm: self.brush_radius_mm as f32,
-                            delta_lps: [dx as f32, dy as f32, dz as f32],
+                            center_lps: pick.lps,
+                            prev_lps: prev,
+                            radius_mm: self.brush_radius_mm,
+                            erase_override: None,
                         });
                     }
                 } else {
@@ -493,11 +496,11 @@ impl MedEguiApp {
                 ui.separator();
                 let mut vs = self.session.view_state.clone();
                 let changed_flags = ui.checkbox(&mut vs.show_contours, "Contours").changed()
-                    | ui.checkbox(&mut vs.show_voxel_fill, "Voxel Fill").changed()
+                    | ui.checkbox(&mut vs.show_fill, "SDF Fill").changed()
                     | ui.checkbox(&mut vs.show_crosshair, "Crosshair").changed();
                 if changed_flags {
                     self.dispatch(EditCommand::SetDisplayFlags {
-                        show_voxel_fill: vs.show_voxel_fill,
+                        show_fill: vs.show_fill,
                         show_contours: vs.show_contours,
                         show_crosshair: vs.show_crosshair,
                     });
@@ -541,22 +544,22 @@ impl MedEguiApp {
                         ];
                         palette[(idx - 1) % palette.len()]
                     };
+                    if ui.button("+ SDF ROI").clicked() {
+                        let next_idx = self.summary.rois.len() + 1;
+                        self.dispatch(EditCommand::CreateRoi {
+                            name: format!("SDF_ROI_{next_idx}"),
+                            color: create_palette(next_idx),
+                            rt_type: RtRoiType::Gtv,
+                            kind: RoiKind::Sdf,
+                        });
+                    }
                     if ui.button("+ Mesh ROI").clicked() {
                         let next_idx = self.summary.rois.len() + 1;
                         self.dispatch(EditCommand::CreateRoi {
                             name: format!("Mesh_ROI_{next_idx}"),
                             color: create_palette(next_idx),
-                            rt_type: RtRoiType::Gtv,
-                            backend: RepresentationKind::Mesh,
-                        });
-                    }
-                    if ui.button("+ Contour ROI").clicked() {
-                        let next_idx = self.summary.rois.len() + 1;
-                        self.dispatch(EditCommand::CreateRoi {
-                            name: format!("Contour_ROI_{next_idx}"),
-                            color: create_palette(next_idx),
-                            rt_type: RtRoiType::Ctv,
-                            backend: RepresentationKind::Contour,
+                            rt_type: RtRoiType::Other,
+                            kind: RoiKind::MeshNative,
                         });
                     }
                 });
@@ -577,58 +580,23 @@ impl MedEguiApp {
                             let swatch =
                                 egui::Color32::from_rgb(roi.color[0], roi.color[1], roi.color[2]);
                             ui.colored_label(swatch, "■");
-                            let tag = match roi.authoritative {
-                                RepresentationKind::Contour => "CON",
-                                RepresentationKind::Voxel => "VOX",
-                                RepresentationKind::Mesh => "MSH",
-                            };
+                            let tag = roi.kind.badge();
                             let text = format!("{} [{tag}]", roi.name);
                             if ui.selectable_label(is_selected, text).clicked() {
                                 self.selected_roi_id = Some(roi.id);
                             }
                         });
                         ui.indent(roi.id.0, |ui| {
-                            if roi.sdf_active_bricks > 0 {
-                                ui.small(format!(
-                                    "vol {:.2} cc | slc {} | tri {} | octree brk {}",
-                                    roi.metrics.volume_cc,
-                                    roi.metrics.slice_count,
-                                    roi.metrics.triangle_count,
-                                    roi.sdf_active_bricks
-                                ));
-                            } else {
-                                ui.small(format!(
-                                    "vol {:.2} cc | slc {} | tri {} | adaptive",
-                                    roi.metrics.volume_cc,
-                                    roi.metrics.slice_count,
-                                    roi.metrics.triangle_count
-                                ));
-                            }
+                            let bricks =
+                                roi.metrics.narrow_band_bricks + roi.metrics.solid_inside_bricks;
+                            let mesh_tag = if roi.mesh_fresh { "fresh" } else { "lazy" };
+                            ui.small(format!(
+                                "vol {:.2} cc | brk {bricks} | tri {} | mesh:{mesh_tag}",
+                                roi.metrics.volume_cc, roi.metrics.triangle_count,
+                            ));
                         });
                     }
                 });
-
-                if let Some(sel_id) = self.selected_roi_id
-                    && let Some(sel) = rois.iter().find(|r| r.id == sel_id)
-                {
-                    ui.separator();
-                    ui.label(format!("Convert {} ->", sel.name));
-                    ui.horizontal(|ui| {
-                        for (kind, label) in [
-                            (RepresentationKind::Contour, "Contour"),
-                            (RepresentationKind::Mesh, "Mesh"),
-                            (RepresentationKind::Voxel, "Voxel"),
-                        ] {
-                            let active = sel.authoritative == kind;
-                            if ui.selectable_label(active, label).clicked() && !active {
-                                self.dispatch(EditCommand::ConvertRoiBackend {
-                                    roi_id: sel_id,
-                                    target: kind,
-                                });
-                            }
-                        }
-                    });
-                }
             });
     }
 
@@ -641,8 +609,8 @@ impl MedEguiApp {
                 let prev_tool = self.tool;
                 for (mode, label) in [
                     (ToolMode::Crosshair, "Crosshair (Navigate)"),
-                    (ToolMode::Brush, "Brush (Contour)"),
-                    (ToolMode::Eraser, "Eraser (Contour)"),
+                    (ToolMode::Brush, "Brush (SDF)"),
+                    (ToolMode::Eraser, "Eraser (SDF)"),
                     (ToolMode::Spline, "Smooth Spline"),
                     (ToolMode::Deform, "Nudge 3D (SDF)"),
                 ] {
@@ -675,6 +643,20 @@ impl MedEguiApp {
                         .text("Radius (mm)")
                         .fixed_decimals(1),
                 );
+                ui.checkbox(&mut self.slice_lock, "Slice-Lock (vs 3D Falloff)");
+                let mut preview_mm = self.session.view_state.margin_preview_mm;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut preview_mm, -4.0..=4.0)
+                            .text("Preview mm")
+                            .fixed_decimals(1),
+                    )
+                    .changed()
+                {
+                    self.dispatch(EditCommand::SetMarginPreview {
+                        margin_mm: preview_mm,
+                    });
+                }
 
                 if let Some(sel_id) = self.selected_roi_id
                     && self.summary.rois.iter().any(|r| r.id == sel_id)
@@ -682,13 +664,6 @@ impl MedEguiApp {
                     ui.separator();
                     ui.heading("Adaptive Octree SDF & Surface");
                     ui.horizontal(|ui| {
-                        if ui.button("Smooth (3x)").clicked() {
-                            self.dispatch(EditCommand::SmoothMesh {
-                                roi_id: sel_id,
-                                iterations: 3,
-                                lambda: 0.45,
-                            });
-                        }
                         if ui.button("Curv Smooth").clicked() {
                             self.dispatch(EditCommand::CurvatureSmoothRoi {
                                 roi_id: sel_id,
@@ -760,8 +735,8 @@ impl MedEguiApp {
                                 ] {
                                     if ui.button(label).clicked() {
                                         self.dispatch(EditCommand::BooleanRoi {
-                                            target_roi: sel_id,
-                                            other_roi: other_id,
+                                            target_id: sel_id,
+                                            other_id,
                                             op,
                                         });
                                     }
@@ -867,7 +842,6 @@ impl MedEguiApp {
                         });
                     }
                     if let Some(sel_id) = self.selected_roi_id {
-                        let geom = self.session.volume.geometry.clone();
                         let cur_gen = self
                             .session
                             .rois
@@ -878,8 +852,8 @@ impl MedEguiApp {
                             .sdf_debug_cache
                             .is_some_and(|(id, g, _)| id == sel_id && g == cur_gen);
                         if !cache_hit
-                            && let Ok(roi) = self.session.rois.get_mut_or_err(sel_id)
-                            && let Ok(snap) = roi.ensure_sdf_debug_snapshot(&geom)
+                            && let Some(roi) = self.session.rois.get(sel_id)
+                            && let Some(snap) = roi.sdf_debug_snapshot()
                         {
                             let mut counts = SdfDebugCounts {
                                 l0: snap.l0_bricks,
@@ -953,7 +927,8 @@ impl MedEguiApp {
                     (nx, ny)
                 };
 
-                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !self.draft_spline_lps.is_empty()
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                    && !self.draft_spline_lps.is_empty()
                 {
                     self.clear_spline_draft();
                 }
@@ -965,7 +940,8 @@ impl MedEguiApp {
                     self.commit_spline_draft();
                 } else if let Some(pos) = response.interact_pointer_pos() {
                     let (nx, ny) = to_norm(pos);
-                    if self.tool == ToolMode::Spline && response.clicked_by(egui::PointerButton::Primary)
+                    if self.tool == ToolMode::Spline
+                        && response.clicked_by(egui::PointerButton::Primary)
                     {
                         if !(nx >= 0.5 && ny >= 0.5) {
                             self.add_spline_point_at(nx, ny, pos);
@@ -1028,7 +1004,17 @@ impl MedEguiApp {
                 }
 
                 if response.drag_stopped() {
+                    let was_mpr_tool = self.drag.mode == Some(DragKind::MprTool);
                     self.drag = DragState::default();
+                    if was_mpr_tool
+                        && matches!(
+                            self.tool,
+                            ToolMode::Brush | ToolMode::Eraser | ToolMode::Deform
+                        )
+                        && let Some(roi_id) = self.selected_roi_id
+                    {
+                        self.dispatch(EditCommand::FinishStroke { roi_id });
+                    }
                 }
 
                 if response.hovered()
@@ -1204,7 +1190,7 @@ impl MedEguiApp {
                     .collect();
                 painter.add(egui::Shape::line(
                     pts,
-                    egui::Stroke::new(2.0, egui::Color32::from_rgb(56, 189, 248)),
+                    egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(56, 189, 248)),
                 ));
             }
             for (idx, &p) in self.draft_spline_screen.iter().enumerate() {
@@ -1233,7 +1219,7 @@ impl MedEguiApp {
                     ToolMode::Brush => egui::Color32::from_rgb(251, 191, 36),
                     ToolMode::Crosshair | ToolMode::Spline => egui::Color32::TRANSPARENT,
                 };
-                painter.circle_stroke(pos, radius_px, egui::Stroke::new(1.5, stroke_col));
+                painter.circle_stroke(pos, radius_px, egui::Stroke::new(1.5_f32, stroke_col));
             }
         }
     }

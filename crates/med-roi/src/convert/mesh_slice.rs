@@ -2,7 +2,7 @@ use glam::DVec3;
 use med_core::{PlaneFrame, Result, SlicePlane, VolumeGeometry};
 
 use crate::contour::{ContourPolygon, ContourSet};
-use crate::convert::contour_voxel::stitch_segments_2d;
+use crate::convert::slice_2d::stitch_segments_2d;
 use crate::mesh::TriangleMesh;
 use crate::voxel::VoxelMask;
 
@@ -46,7 +46,7 @@ pub fn build_mesh_slice_bvh(mesh: &TriangleMesh) -> MeshSliceBvh {
 
     let mut bounds = Vec::with_capacity(tri_count);
     let mut tri_indices = Vec::with_capacity(tri_count);
-    for (t_idx, tri) in mesh.indices.chunks_exact(3).enumerate() {
+    for (t_idx, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
         let i0 = tri[0] as usize;
         let i1 = tri[1] as usize;
         let i2 = tri[2] as usize;
@@ -83,7 +83,10 @@ pub fn build_mesh_slice_bvh(mesh: &TriangleMesh) -> MeshSliceBvh {
     let mut nodes = Vec::with_capacity(total / 8 + 8);
     let mut order: Vec<u32> = (0..total as u32).collect();
     build_bvh_node(&bounds, &mut order, 0, total, &mut nodes);
-    let reordered: Vec<u32> = order.into_iter().map(|idx| tri_indices[idx as usize]).collect();
+    let reordered: Vec<u32> = order
+        .into_iter()
+        .map(|idx| tri_indices[idx as usize])
+        .collect();
 
     MeshSliceBvh {
         nodes,
@@ -231,7 +234,7 @@ fn slice_verts_ijk_on_axis(
 ) -> Vec<Vec<[f64; 2]>> {
     let mut segments: Vec<([f64; 2], [f64; 2])> = Vec::new();
 
-    for tri in indices.chunks_exact(3) {
+    for tri in indices.as_chunks::<3>().0 {
         let i0 = tri[0] as usize;
         let i1 = tri[1] as usize;
         let i2 = tri[2] as usize;
@@ -321,7 +324,7 @@ pub fn slice_mesh_on_plane_frame(mesh: &TriangleMesh, frame: &PlaneFrame) -> Vec
 
     let n_verts = mesh.positions.len();
     let mut segments: Vec<([f64; 2], [f64; 2])> = Vec::new();
-    for tri in mesh.indices.chunks_exact(3) {
+    for tri in mesh.indices.as_chunks::<3>().0 {
         let i0 = tri[0] as usize;
         let i1 = tri[1] as usize;
         let i2 = tri[2] as usize;

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use med_core::{ImageVolume, Result, VolumeGeometry};
-use med_roi::{RoiMetadata, RoiSet, RtRoiType, VoxelMask, voxel_to_contour, voxel_to_mesh};
+use med_roi::{RoiMetadata, RoiSet, RtRoiType, SparseSdfGrid};
 
 /// Built-in deterministic medical imaging phantoms for testing, demos, and QA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -22,7 +22,7 @@ impl PhantomKind {
     }
 }
 
-/// Generates a synthetic CT `ImageVolume` and multi-backend `RoiSet` in LPS coordinates.
+/// Generates a synthetic CT `ImageVolume` and SDF-canonical `RoiSet` in LPS coordinates.
 pub fn generate_phantom(kind: PhantomKind) -> Result<(ImageVolume, RoiSet)> {
     match kind {
         PhantomKind::Pelvis => generate_pelvis(),
@@ -41,6 +41,87 @@ fn det_noise_hu(i: usize, j: usize, k: usize, amp: f32) -> f32 {
     (unit - 0.5) * 2.0 * amp
 }
 
+#[inline]
+fn sphere_sdf(p: [f64; 3], center: [f64; 3], radius: f64) -> f32 {
+    let dx = p[0] - center[0];
+    let dy = p[1] - center[1];
+    let dz = p[2] - center[2];
+    ((dx * dx + dy * dy + dz * dz).sqrt() - radius) as f32
+}
+
+#[inline]
+fn ellipsoid_sdf(p: [f64; 3], center: [f64; 3], radii: [f64; 3]) -> f32 {
+    let dx = p[0] - center[0];
+    let dy = p[1] - center[1];
+    let dz = p[2] - center[2];
+    let k0 = ((dx / radii[0]).powi(2) + (dy / radii[1]).powi(2) + (dz / radii[2]).powi(2)).sqrt();
+    let k1 = ((dx / (radii[0] * radii[0])).powi(2)
+        + (dy / (radii[1] * radii[1])).powi(2)
+        + (dz / (radii[2] * radii[2])).powi(2))
+    .sqrt();
+    if k1 < 1e-9 {
+        -radii[0].min(radii[1]).min(radii[2]) as f32
+    } else {
+        (k0 * (k0 - 1.0) / k1) as f32
+    }
+}
+
+#[inline]
+fn combine_capped_z(rad_sdf: f32, z: f64, z_min: f64, z_max: f64) -> f32 {
+    let z_mid = 0.5 * (z_min + z_max);
+    let half_h = 0.5 * (z_max - z_min);
+    let dz = ((z - z_mid).abs() - half_h) as f32;
+    rad_sdf.max(dz).min(0.0) + (rad_sdf.max(0.0).powi(2) + dz.max(0.0).powi(2)).sqrt()
+}
+
+#[inline]
+fn pelvis_prostate_sdf(p: [f64; 3]) -> f32 {
+    ellipsoid_sdf(p, [0.0, -4.0, -14.0], [18.0, 15.0, 16.0])
+}
+
+#[inline]
+fn pelvis_bladder_sdf(p: [f64; 3]) -> f32 {
+    ellipsoid_sdf(p, [0.0, -26.0, 16.0], [26.0, 20.0, 22.0])
+}
+
+#[inline]
+fn pelvis_rectum_sdf(p: [f64; 3]) -> f32 {
+    let yc = 22.0 + 4.0 * (p[2] * 0.04).sin();
+    let dx = p[0];
+    let dy = p[1] - yc;
+    let k0 = ((dx / 13.5).powi(2) + (dy / 13.5).powi(2)).sqrt();
+    let rad = ((k0 - 1.0) * 13.5) as f32;
+    combine_capped_z(rad, p[2], -60.0, 50.0)
+}
+
+#[inline]
+fn ellipse_z_sdf(p: [f64; 3], cx: f64, cy: f64, rx: f64, ry: f64, z0: f64, z1: f64) -> f32 {
+    let dx = p[0] - cx;
+    let dy = p[1] - cy;
+    let k0 = ((dx / rx).powi(2) + (dy / ry).powi(2)).sqrt();
+    let k1 = ((dx / (rx * rx)).powi(2) + (dy / (ry * ry)).powi(2)).sqrt();
+    let rad = if k1 < 1e-9 {
+        -rx.min(ry) as f32
+    } else {
+        (k0 * (k0 - 1.0) / k1) as f32
+    };
+    combine_capped_z(rad, p[2], z0, z1)
+}
+
+#[inline]
+fn pelvis_bone_sdf(p: [f64; 3]) -> f32 {
+    let left_ilium = ellipse_z_sdf(p, 56.0, 6.0, 16.0, 34.0, -35.0, 55.0);
+    let right_ilium = ellipse_z_sdf(p, -56.0, 6.0, 16.0, 34.0, -35.0, 55.0);
+    let sacrum = ellipse_z_sdf(p, 0.0, 44.0, 24.0, 14.0, -45.0, 50.0);
+    let femoral_l = sphere_sdf(p, [66.0, 2.0, -36.0], 17.0);
+    let femoral_r = sphere_sdf(p, [-66.0, 2.0, -36.0], 17.0);
+    left_ilium
+        .min(right_ilium)
+        .min(sacrum)
+        .min(femoral_l)
+        .min(femoral_r)
+}
+
 fn generate_pelvis() -> Result<(ImageVolume, RoiSet)> {
     let dims = [128, 128, 64];
     let spacing = [2.0, 2.0, 2.5];
@@ -52,60 +133,30 @@ fn generate_pelvis() -> Result<(ImageVolume, RoiSet)> {
     let geom = VolumeGeometry::axis_aligned(dims, origin, spacing)?;
     let mut vol = ImageVolume::filled(geom.clone(), -1000.0, "CT", "Synthetic Pelvis Phantom")?;
 
-    let mut prostate_mask = VoxelMask::new_empty(geom.clone())?;
-    let mut bladder_mask = VoxelMask::new_empty(geom.clone())?;
-    let mut rectum_mask = VoxelMask::new_empty(geom.clone())?;
-    let mut bone_mask = VoxelMask::new_empty(geom.clone())?;
-
     for k in 0..dims[2] {
         for j in 0..dims[1] {
             for i in 0..dims[0] {
-                let [x, y, z] = geom.ijk_to_lps([i as f64, j as f64, k as f64]);
-                let body_r = (x / 108.0).powi(2) + (y / 78.0).powi(2);
+                let p = geom.ijk_to_lps([i as f64, j as f64, k as f64]);
+                let body_r = (p[0] / 108.0).powi(2) + (p[1] / 78.0).powi(2);
                 if body_r > 1.0 {
                     continue;
                 }
 
                 let mut hu = if body_r > 0.78 { -90.0_f32 } else { 28.0_f32 };
 
-                let left_ilium = ((x - 56.0) / 16.0).powi(2) + ((y - 6.0) / 34.0).powi(2) <= 1.0
-                    && z > -35.0
-                    && z < 55.0;
-                let right_ilium = ((x + 56.0) / 16.0).powi(2) + ((y - 6.0) / 34.0).powi(2) <= 1.0
-                    && z > -35.0
-                    && z < 55.0;
-                let sacrum = (x / 24.0).powi(2) + ((y - 44.0) / 14.0).powi(2) <= 1.0
-                    && z > -45.0
-                    && z < 50.0;
-                let femoral_l =
-                    (x - 66.0).powi(2) + (y - 2.0).powi(2) + (z + 36.0).powi(2) <= 17.0_f64.powi(2);
-                let femoral_r =
-                    (x + 66.0).powi(2) + (y - 2.0).powi(2) + (z + 36.0).powi(2) <= 17.0_f64.powi(2);
-
-                if left_ilium || right_ilium || sacrum || femoral_l || femoral_r {
+                if pelvis_bone_sdf(p) <= 0.0 {
                     hu = 720.0;
-                    bone_mask.set(i, j, k, true);
                 }
-
-                let bladder_d =
-                    (x / 26.0).powi(2) + ((y + 26.0) / 20.0).powi(2) + ((z - 16.0) / 22.0).powi(2);
-                if bladder_d <= 1.0 {
+                if pelvis_bladder_sdf(p) <= 0.0 {
                     hu = 12.0;
-                    bladder_mask.set(i, j, k, true);
                 }
-
-                let prostate_d =
-                    (x / 18.0).powi(2) + ((y + 4.0) / 15.0).powi(2) + ((z + 14.0) / 16.0).powi(2);
-                if prostate_d <= 1.0 {
+                if pelvis_prostate_sdf(p) <= 0.0 {
                     hu = 58.0;
-                    prostate_mask.set(i, j, k, true);
                 }
-
-                let rect_y_center = 22.0 + 4.0 * (z * 0.04).sin();
-                let rect_r2 = (x / 13.5).powi(2) + ((y - rect_y_center) / 13.5).powi(2);
-                if rect_r2 <= 1.0 && z > -60.0 && z < 50.0 {
-                    hu = if rect_r2 <= 0.30 { -220.0 } else { 42.0 };
-                    rectum_mask.set(i, j, k, true);
+                if pelvis_rectum_sdf(p) <= 0.0 {
+                    let yc = 22.0 + 4.0 * (p[2] * 0.04).sin();
+                    let inner = (p[0] / 13.5).powi(2) + ((p[1] - yc) / 13.5).powi(2) <= 0.30;
+                    hu = if inner { -220.0 } else { 42.0 };
                 }
 
                 hu += det_noise_hu(i, j, k, 5.0);
@@ -115,27 +166,60 @@ fn generate_pelvis() -> Result<(ImageVolume, RoiSet)> {
     }
 
     let mut rois = RoiSet::new();
-    let prostate_contours = voxel_to_contour(&prostate_mask, &geom)?;
-    rois.add_contour(
+    rois.add_sdf(
         RoiMetadata::new("Prostate_GTV", [245, 76, 76, 255], RtRoiType::Gtv),
-        prostate_contours,
+        SparseSdfGrid::from_analytic_sdf(
+            [-20.0, -21.0, -32.0],
+            [20.0, 13.0, 4.0],
+            pelvis_prostate_sdf,
+        ),
     );
-    rois.add_voxel(
+    rois.add_sdf(
         RoiMetadata::new("Bladder_OAR", [245, 196, 54, 255], RtRoiType::Oar),
-        bladder_mask,
+        SparseSdfGrid::from_analytic_sdf(
+            [-28.0, -48.0, -8.0],
+            [28.0, -4.0, 40.0],
+            pelvis_bladder_sdf,
+        ),
     );
-    let mut rectum_mesh = voxel_to_mesh(&rectum_mask)?;
-    rectum_mesh.taubin_smooth(2, 0.5, -0.53);
-    rois.add_mesh(
+    rois.add_sdf(
         RoiMetadata::new("Rectum_OAR", [48, 208, 200, 255], RtRoiType::Oar),
-        rectum_mesh,
+        SparseSdfGrid::from_analytic_sdf(
+            [-16.0, 3.0, -62.0],
+            [16.0, 41.0, 52.0],
+            pelvis_rectum_sdf,
+        ),
     );
-    rois.add_voxel(
+    rois.add_sdf(
         RoiMetadata::new("PelvicBone", [168, 138, 255, 255], RtRoiType::Other),
-        bone_mask,
+        SparseSdfGrid::from_analytic_sdf(
+            [-86.0, -30.0, -56.0],
+            [86.0, 62.0, 58.0],
+            pelvis_bone_sdf,
+        ),
     );
 
     Ok((vol, rois))
+}
+
+#[inline]
+fn thorax_lung_left_sdf(p: [f64; 3]) -> f32 {
+    ellipsoid_sdf(p, [60.0, 2.0, 0.0], [42.0, 56.0, 68.0])
+}
+
+#[inline]
+fn thorax_lung_right_sdf(p: [f64; 3]) -> f32 {
+    ellipsoid_sdf(p, [-60.0, 2.0, 0.0], [42.0, 56.0, 68.0])
+}
+
+#[inline]
+fn thorax_heart_sdf(p: [f64; 3]) -> f32 {
+    ellipsoid_sdf(p, [14.0, -22.0, -10.0], [34.0, 30.0, 36.0])
+}
+
+#[inline]
+fn thorax_tumor_sdf(p: [f64; 3]) -> f32 {
+    sphere_sdf(p, [66.0, -6.0, 8.0], 16.0)
 }
 
 fn generate_thorax() -> Result<(ImageVolume, RoiSet)> {
@@ -149,51 +233,28 @@ fn generate_thorax() -> Result<(ImageVolume, RoiSet)> {
     let geom = VolumeGeometry::axis_aligned(dims, origin, spacing)?;
     let mut vol = ImageVolume::filled(geom.clone(), -1000.0, "CT", "Synthetic Thorax Phantom")?;
 
-    let mut tumor_mask = VoxelMask::new_empty(geom.clone())?;
-    let mut lung_mask = VoxelMask::new_empty(geom.clone())?;
-    let mut heart_mask = VoxelMask::new_empty(geom.clone())?;
-
     for k in 0..dims[2] {
         for j in 0..dims[1] {
             for i in 0..dims[0] {
-                let [x, y, z] = geom.ijk_to_lps([i as f64, j as f64, k as f64]);
-                let body_r = (x / 138.0).powi(2) + (y / 96.0).powi(2);
+                let p = geom.ijk_to_lps([i as f64, j as f64, k as f64]);
+                let body_r = (p[0] / 138.0).powi(2) + (p[1] / 96.0).powi(2);
                 if body_r > 1.0 {
                     continue;
                 }
 
                 let mut hu = if body_r > 0.80 { -90.0_f32 } else { 32.0_f32 };
 
-                let left_lung =
-                    ((x - 60.0) / 42.0).powi(2) + ((y - 2.0) / 56.0).powi(2) + (z / 68.0).powi(2)
-                        <= 1.0;
-                let right_lung =
-                    ((x + 60.0) / 42.0).powi(2) + ((y - 2.0) / 56.0).powi(2) + (z / 68.0).powi(2)
-                        <= 1.0;
-                if left_lung || right_lung {
+                if thorax_lung_left_sdf(p) <= 0.0 || thorax_lung_right_sdf(p) <= 0.0 {
                     hu = -760.0;
-                    if left_lung {
-                        lung_mask.set(i, j, k, true);
-                    }
                 }
-
-                let heart_d = ((x - 14.0) / 34.0).powi(2)
-                    + ((y + 22.0) / 30.0).powi(2)
-                    + ((z + 10.0) / 36.0).powi(2);
-                if heart_d <= 1.0 {
+                if thorax_heart_sdf(p) <= 0.0 {
                     hu = 48.0;
-                    heart_mask.set(i, j, k, true);
                 }
-
-                let spine_d = (x / 16.0).powi(2) + ((y - 54.0) / 16.0).powi(2);
-                if spine_d <= 1.0 {
+                if (p[0] / 16.0).powi(2) + ((p[1] - 54.0) / 16.0).powi(2) <= 1.0 {
                     hu = 680.0;
                 }
-
-                let tumor_d = (x - 66.0).powi(2) + (y + 6.0).powi(2) + (z - 8.0).powi(2);
-                if tumor_d <= 16.0_f64.powi(2) {
+                if thorax_tumor_sdf(p) <= 0.0 {
                     hu = 44.0;
-                    tumor_mask.set(i, j, k, true);
                 }
 
                 hu += det_noise_hu(i, j, k, 6.0);
@@ -203,23 +264,43 @@ fn generate_thorax() -> Result<(ImageVolume, RoiSet)> {
     }
 
     let mut rois = RoiSet::new();
-    let tumor_contours = voxel_to_contour(&tumor_mask, &geom)?;
-    rois.add_contour(
+    rois.add_sdf(
         RoiMetadata::new("Lung_GTV", [245, 76, 76, 255], RtRoiType::Gtv),
-        tumor_contours,
+        SparseSdfGrid::from_analytic_sdf(
+            [48.0, -24.0, -10.0],
+            [84.0, 12.0, 26.0],
+            thorax_tumor_sdf,
+        ),
     );
-    let mut heart_mesh = voxel_to_mesh(&heart_mask)?;
-    heart_mesh.taubin_smooth(2, 0.5, -0.53);
-    rois.add_mesh(
+    rois.add_sdf(
         RoiMetadata::new("Heart_OAR", [245, 196, 54, 255], RtRoiType::Oar),
-        heart_mesh,
+        SparseSdfGrid::from_analytic_sdf(
+            [-22.0, -54.0, -48.0],
+            [50.0, 10.0, 28.0],
+            thorax_heart_sdf,
+        ),
     );
-    rois.add_voxel(
+    rois.add_sdf(
         RoiMetadata::new("LeftLung_OAR", [48, 208, 200, 255], RtRoiType::Oar),
-        lung_mask,
+        SparseSdfGrid::from_analytic_sdf(
+            [16.0, -56.0, -70.0],
+            [104.0, 60.0, 70.0],
+            thorax_lung_left_sdf,
+        ),
     );
 
     Ok((vol, rois))
+}
+
+#[inline]
+fn cal_sphere_sdf(p: [f64; 3]) -> f32 {
+    sphere_sdf(p, [0.0, 0.0, 0.0], 24.0)
+}
+
+#[inline]
+fn cal_cyl_sdf(p: [f64; 3]) -> f32 {
+    let rad = (((p[0] - 36.0).powi(2) + (p[1] - 10.0).powi(2)).sqrt() - 12.0) as f32;
+    combine_capped_z(rad, p[2], -30.0, 30.0)
 }
 
 fn generate_calibration() -> Result<(ImageVolume, RoiSet)> {
@@ -232,25 +313,20 @@ fn generate_calibration() -> Result<(ImageVolume, RoiSet)> {
     ];
     let geom = VolumeGeometry::axis_aligned(dims, origin, spacing)?;
     let mut vol = ImageVolume::filled(geom.clone(), -1000.0, "CT", "Analytic Calibration Phantom")?;
-    let mut sphere_mask = VoxelMask::new_empty(geom.clone())?;
-    let mut cyl_mask = VoxelMask::new_empty(geom.clone())?;
 
     for k in 0..dims[2] {
         for j in 0..dims[1] {
             for i in 0..dims[0] {
-                let [x, y, z] = geom.ijk_to_lps([i as f64, j as f64, k as f64]);
-                let body_r2 = x * x + y * y;
-                if body_r2 > 76.0_f64.powi(2) {
+                let p = geom.ijk_to_lps([i as f64, j as f64, k as f64]);
+                if p[0] * p[0] + p[1] * p[1] > 76.0_f64.powi(2) {
                     continue;
                 }
                 let mut hu = 20.0_f32;
-                if x * x + y * y + z * z <= 24.0_f64.powi(2) {
+                if cal_sphere_sdf(p) <= 0.0 {
                     hu = 140.0;
-                    sphere_mask.set(i, j, k, true);
                 }
-                if (x - 36.0).powi(2) + (y - 10.0).powi(2) <= 12.0_f64.powi(2) && z.abs() <= 30.0 {
+                if cal_cyl_sdf(p) <= 0.0 {
                     hu = 95.0;
-                    cyl_mask.set(i, j, k, true);
                 }
                 vol.set(i, j, k, hu);
             }
@@ -258,14 +334,13 @@ fn generate_calibration() -> Result<(ImageVolume, RoiSet)> {
     }
 
     let mut rois = RoiSet::new();
-    rois.add_voxel(
+    rois.add_sdf(
         RoiMetadata::new("CalSphere_24mm", [245, 76, 76, 255], RtRoiType::Gtv),
-        sphere_mask,
+        SparseSdfGrid::from_analytic_sdf([-26.0, -26.0, -26.0], [26.0, 26.0, 26.0], cal_sphere_sdf),
     );
-    let cyl_contours = voxel_to_contour(&cyl_mask, &geom)?;
-    rois.add_contour(
+    rois.add_sdf(
         RoiMetadata::new("CalCylinder", [48, 208, 200, 255], RtRoiType::Oar),
-        cyl_contours,
+        SparseSdfGrid::from_analytic_sdf([22.0, -4.0, -32.0], [50.0, 24.0, 32.0], cal_cyl_sdf),
     );
     Ok((vol, rois))
 }

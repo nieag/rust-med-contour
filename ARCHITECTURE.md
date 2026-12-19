@@ -1,92 +1,39 @@
-# Architecture: `rust-med-contour`
+# Architecture (`rust-med-contour`)
 
-`rust-med-contour` is a native + web + headless/CLI/MCP medical image editing workbench and zero-cloud Data Vault Hub built on a strict acyclic layered architecture across both Rust crates and JS/TS monorepo packages.
+Standalone medical image segmentation workstation built around a **single canonical persisted 3D source of truth**: a 2:1 balanced hashed octree narrow-band Signed Distance Field (`SparseSdfGrid`, `RoiKind::Sdf`) in continuous patient millimeters (DICOM **LPS**), alongside an explicit `RoiKind::MeshNative` exception for implants/cutting planes and zero server/vault backend dependencies.
 
-## Layered Rust Crate DAG & Import Hygiene
+## 1. Crate Dependency DAG (Enforced by `xtask` + Clippy)
 
-Lower layers must never depend on higher layers. Every crate's `src/lib.rs` declares scoped modules and uses explicit re-exports (`pub use module::{SymbolA, SymbolB};`) — wildcard imports (`*`) and `unsafe` code are forbidden workspace-wide.
+Lower layers MUST NOT depend on higher or sibling layers:
 
-```
-Layer 0: med-core       (pure LPS/IJK geometry, ImageVolume, SlicePlane, WindowLevel, MedError; zero I/O, zero GPU, WASM-safe)
-   ├──   med-cas        (pure-Rust BLAKE3 content-addressed store with hot/WORM tiers, hot GC, and integrity scrubbing)
-   │
-Layer 1: med-roi        (depends ONLY on med-core: VoxelMask, ContourSet, TriangleMesh, conversion graph, RoiStructure lazy cache, RoiSet)
-   │
-Layer 2: med-io         (depends ONLY on med-core, med-roi: synthetic phantoms, NIfTI-1 .nii/.nii.gz, DICOM CT/MR & RTSTRUCT)
-   ├──   med-vault-types (depends ONLY on med-core, med-roi: WASM-safe ObjectId/CommitId/LockId, provenance, export & sync DTOs)
-   │
-Layer 3: med-render     (depends ONLY on med-core, med-roi: unified wgpu 24 GPU renderer for 2D MPR, contour overlays, 3D mesh, 2x2 Quad, headless PNG + WebGPU/WebGL2)
-   ├──   med-vault      (depends on med-core, med-roi, med-io, med-cas, med-vault-types: SQLite WAL metadata, Merkle commits, Ed25519 WORM lockdowns, sync client, NIfTI release export, Vault QA)
-   │
-Layer 4: med-app        (depends on med-core, med-roi, med-io, med-render: WorkspaceSession, EditCommand dispatcher, undo/redo, visual QA suite)
-   ├── Layer 5a: med-mcp          (stdio JSON-RPC 2.0 MCP server returning JSON + base64 PNGs + vault commit/lock/fetch tools)
-   ├── Layer 5b: med-wasm         (wasm-bindgen bindings for React WebGPU/WebGL2 browser UI)
-   └── Layer 5c: med-vault-server (single-binary zero-cloud axum HTTP server with Argon2 RBAC tokens, CAS sync, WS rooms, and static Hub serving on /)
-          │
-Layer 6:
-   ├── med-cli                 (CLI: qa, render, inspect, batch, mcp, vault)
-   ├── apps/hub                (Standalone Data Vault Hub web app served on / by med-vault-server; zero WASM/Tauri/WebGPU deps)
-   ├── apps/editor             (Standalone 4-pane Medical Image & ROI Editor; connects to Hub via ?server=&case=&commit= deep links)
-   └── apps/desktop/src-tauri  (Tauri 2.0 native Editor shell wrapping med-app + Metal/Vulkan/DX12 wgpu offscreen rendering with binary IPC)
-```
+- **L0 `med-core`**: `VolumeGeometry` (IJK ↔ LPS transforms, oblique `PlaneFrame`), `ImageVolume`, `SlicePlane`, `WindowLevel`, `MedError`.
+- **L1 `med-roi`**: Canonical `SparseSdfGrid` (`8x8x8` interior + 1-voxel ghost apron `10x10x10` bricks in `HashMap<BrickKey, TileEntry>`, restriction/same-level/prolongation apron sync, upwind Godunov redistancing, lazy per-brick Dual Contouring `ensure_surface_mesh`, direct 2D Marching Squares `slice_on_plane_frame`, direct RGBA fill rasterization, brush/polygon/spline/nudge/sculpt/margin/boolean/curvature-smooth/prune-and-coarsen) and `RoiSet` (`RoiKind::Sdf | RoiKind::MeshNative`). Quarantined boundary DTOs (`VoxelMask`, `ContourSet`, `ContourPolygon`) live strictly here and in `med-io` for import/export conversion.
+- **L2 `med-io`**: Analytic SDF synthetic phantoms (`Pelvis`, `Thorax`, `Calibration`), NIfTI-1 (`.nii` / `.nii.gz`), DICOM CT series, and boundary DICOM `RTSTRUCT` converters (`from_contours` / `export_to_contours`).
+- **L3 `med-render`**: Headless & native/WASM `wgpu` rendering pipeline (`MprPass`, `MeshPass`, `ViewportRenderer`). Samples SDF directly on Axial/Coronal/Sagittal/Oblique planes (zero 3D meshing in 2D drag loops) with live `margin_preview_mm` iso-contours (`phi = d`), and triggers `roi.ensure_mesh()` lazily only when rendering 3D.
+- **L4 `med-app`**: `WorkspaceSession`, serializable `EditCommand` dispatcher (`24` commands), undo/redo history (stripping transient mesh caches from snapshots, skipping snapshots on `FinishStroke`), headless GPU Visual QA suite (`qa.rs`), and latency/invariant suite (`perf.rs`).
+- **L5 `med-mcp` / `med-wasm`**: Stdio JSON-RPC 2.0 MCP tool server (`med-mcp`) and browser WebGPU/WebGL2 `wasm-bindgen` canvas host (`med-wasm`).
+- **L6 `med-cli`**: CLI entry point (`qa`, `perf`, `render`, `inspect`, `batch`, `mcp`).
+- **Desktop Apps (`apps/desktop/src-tauri`, `apps/egui`)**: Standalone desktop hosts embedding `med-app` + `med-render`.
 
-## JS/TS Monorepo DAG & Vertical Feature Slices
+## 2. Live Editing & Mesh Lifecycle
 
-The npm workspace enforces a strict 3-layer package DAG and isolated vertical feature slices (`src/features/<slice>/`):
+1. **Per Drag Frame (`Brush2D`, `ObliqueBrush`, `Nudge3D`, `Sculpt3D`):**
+   - Refine touched 2:1 balanced octree bricks to tool scale, stamp/nudge/sculpt in `8x8x8` interiors, sync `10x10x10` ghost aprons (restriction -> same-level -> prolongation), and run local upwind Godunov redistancing.
+   - Bumps `generation` and invalidates lazy 3D mesh caches (`is_mesh_fresh() == false`) **without** running 3D Dual Contouring in the interactive drag loop.
+2. **2D MPR & Oblique Rendering (`MprPass`):**
+   - Slices `roi.slice_on_plane_frame(&plane_frame, 0.0)` and optional preview `margin_preview_mm` (`[-4, 4]` mm) plus direct SDF RGBA overlays (`rasterize_orthogonal_fill_rgba` / `rasterize_oblique_fill_rgba`) directly from bricks.
+3. **Stroke Release (`FinishStroke`):**
+   - Runs far-field constant brick pruning and error-bounded smooth-wall coarsening (`<= 0.05 mm` respecting 2:1 balance) without bloating undo history.
+4. **3D Render & Export (`MeshPass`, `export_rtstruct`):**
+   - Calls `roi.ensure_mesh()` lazily on demand for 3D rendering or boundary export (`RTSTRUCT` / `VoxelMask`).
 
-```
-Layer 0: packages/med-protocol       (@medcontour/protocol: pure DTOs, launch URL contract, hubFilter, spatialProjection)
-   │
-Layer 1:
-   ├── packages/med-vault-client     (@medcontour/vault-client: VaultHttpClient, CollabSocketClient, configStorage, download)
-   ├── packages/med-editor-engine    (@medcontour/editor-engine: EngineTransport, WasmTransport, TauriTransport, wasm-pkg)
-   └── packages/med-ui               (@medcontour/ui: CSS tokens, shared button/badge/card primitives)
-   │
-Layer 2:
-   ├── apps/hub                      (@medcontour/hub: header, catalog, inspector, ingest, locks, releases, live-rooms)
-   └── apps/editor                   (@medcontour/editor: chrome, viewport, tools, structures, collab, vault-sync)
-```
+## 3. JS/TS Standalone Workspace DAG (Enforced by ESLint + `xtask`)
 
-- **Hub ↔ Editor Decoupling:** `apps/hub` has zero dependency on `@medcontour/editor-engine`, `wasm-pkg`, or `@tauri-apps/*`. Phantom creation runs server-side via `POST /v1/cases/{case_id}/phantom`. Launching a case opens `apps/editor` via `?server=...&case=...&commit=...`.
-- **Vertical Feature Isolation:** Inside `apps/hub` and `apps/editor`, sibling slices under `src/features/<slice>/` cannot import one another (`poteto/no-cross-feature-imports`). Shared contracts belong in `packages/med-protocol` or `packages/med-ui`, and orchestration happens in `src/framework/` + `src/app/`.
+- **L0 `@medcontour/protocol`** (`packages/med-protocol`): 1:1 wire types (`EditCommand`, `PhantomKind`, `RoiKind`, `BooleanOp`, `RtRoiType`, `SessionSummary`).
+- **L1 `@medcontour/editor-engine`** (`packages/med-editor-engine`): WASM / Tauri `EngineTransport` abstraction.
+- **L1 `@medcontour/ui`** (`packages/med-ui`): Shared dark workstation tokens (`--sdf`, `--mesh`) and CSS primitives.
+- **L2 `@medcontour/editor`** (`apps/editor`): `framework/` -> isolated `features/{chrome,structures,tools,viewport}/` -> `app/` composition. Zero comments anywhere in `.ts` / `.tsx`.
 
-## Deterministic Guardrails & Verification
+## 4. Coordinate System (DICOM LPS)
 
-- `crates/xtask` (`cargo run -p xtask -- guardrails`) enforces Cargo DAG layers, JS workspace DAG layers, Rust ↔ TS wire-tag protocol contracts (`EditCommand`, `ClientWsMessage`, `ServerWsMessage`, `PhantomKind`/`PhantomPreset`), zero `#[allow(...)]`, zero implementation comments (across `crates/`, `apps/desktop/`, and `apps/egui/`), markdown allowlist (`ARCHITECTURE.md`, `AGENTS.md`, `README.md`, `docs/BACKEND_DESIGN.md`, `docs/REDESIGN_HANDOVER.md`, `docs/WORKBENCH_DESIGN.md`), zero wildcard `pub use *`, and forward + reverse `FEATURE_MAP.json` coverage.
-- Root `eslint.config.mjs` bans `useEffect` and timers outside `src/framework/`, bans `@medcontour/editor-engine` / `wasm-pkg` / `@tauri-apps/*` outside `packages/med-editor-engine` and `apps/editor/src/framework/`, bans cross-feature imports, bans `export *`, and bans comments/`eslint-disable`/`any`.
-- `proptest` suites in `med-core`, `med-roi`, and `med-app` verify affine round-trips, boolean laws, multi-backend state-machine invariants, and undo/redo/IO round-trips; Node TS tests verify `med-protocol` and `med-vault-client`.
-
-## Coordinate Convention (LPS mm)
-
-All spatial data uses DICOM Patient **LPS** (Left = +X, Posterior = +Y, Superior = +Z) in millimeters:
-- `VolumeGeometry` maps voxel grid indices `(i, j, k)` to LPS coordinates via `origin_lps + direction * (spacing_mm * ijk)`.
-- Radiological 2D MPR slice orientation:
-  - **Axial**: horizontal = L→R (`+i`), vertical = A→P (`j`), slice = `k`.
-  - **Coronal**: horizontal = `i`, vertical = S→I (`k` flipped so Superior is top), slice = `j`.
-  - **Sagittal**: horizontal = `j`, vertical = S→I (`k` flipped so Superior is top), slice = `i`.
-- NIfTI-1 `sform` (RAS) is converted to/from LPS by negating the X and Y rows on read and write.
-
-## Multi-Backend ROI Engine (`med-roi`)
-
-Each `RoiStructure` tracks:
-- `authoritative: RepresentationKind` (`Voxel`, `Contour`, or `Mesh`)
-- `generation: u64`
-- Lazy cached derived representations (`voxel`, `contour`, `mesh`) tagged with the generation at which they were derived.
-
-Editing a representation via a tool (`mutate_voxel`, `mutate_contour`, `mutate_mesh`) promotes that representation to authoritative, increments `generation`, and invalidates stale cached views. Reading any other backend lazily converts along the conversion graph:
-- `Contour -> Voxel`: scanline point-in-polygon rasterization per axial slice
-- `Voxel -> Contour`: padded 2D Marching Squares + closed loop stitching
-- `Voxel -> Mesh`: 3D Surface Nets on 1-voxel-padded field with guaranteed outward winding
-- `Mesh -> Contour`: triangle-plane intersection + segment stitching
-- `Mesh -> Voxel`: K-axis ray-triangle parity fill accelerated by XY AABB grid
-- `Contour -> Mesh`: `Contour -> Voxel -> Mesh`
-
-## Visual & Vault QA Artifacts
-
-Run `cargo run -p med-cli -- qa --out artifacts/qa` (or `./scripts/check-architecture.sh`) to render headless `wgpu` visual artifacts (`01_pelvis_quad.png`, `02_backend_conversion_matrix.png`, `03_tool_workflow_story.png`, `04_format_roundtrip_qa.png`), `qa_metrics.json`, and `qa_report.html` for zero-code-review visual inspection, plus `cargo run -p med-cli -- vault qa --out artifacts/vault_qa` for `vault_qa_report.json` and `vault_qa_report.html`.
-
-## Zero-Cloud Vault & Hub Deployment
-
-- Local binary (serves Hub UI on `/` + API on `/v1/*`): `./scripts/deploy-local.sh`
-- Docker Compose (`MED_VAULT_HUB_DIR=/srv/med-hub`): `docker compose -f deploy/compose.yml up -d`
-- Bare-metal systemd: `deploy/med-vault.service`
+All voxel indices `(i, j, k)` map cleanly to right-handed patient coordinates `(x: Left+, y: Posterior+, z: Superior+)` via affine direction columns in `VolumeGeometry`, matching the SDF brick world space across axial, sagittal, coronal, oblique, and 3D views.

@@ -18,7 +18,5 @@ med-io = { workspace = true }
 med-render = { workspace = true }
 med-app = { workspace = true }
 med-mcp = { workspace = true }
-med-vault = { workspace = true }
-med-vault-types = { workspace = true }
 clap = { workspace = true }
 serde_json = { workspace = true }

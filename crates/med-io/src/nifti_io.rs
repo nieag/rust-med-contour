@@ -232,7 +232,7 @@ fn decode_nifti_voxels(
             if payload.len() < count * 2 {
                 return Err(MedError::Format("truncated int16 NIfTI payload".into()));
             }
-            for ch in payload[..count * 2].chunks_exact(2) {
+            for ch in payload[..count * 2].as_chunks::<2>().0 {
                 let v = i16::from_le_bytes([ch[0], ch[1]]) as f32;
                 out.push(v * slope + inter);
             }
@@ -241,7 +241,7 @@ fn decode_nifti_voxels(
             if payload.len() < count * 2 {
                 return Err(MedError::Format("truncated uint16 NIfTI payload".into()));
             }
-            for ch in payload[..count * 2].chunks_exact(2) {
+            for ch in payload[..count * 2].as_chunks::<2>().0 {
                 let v = u16::from_le_bytes([ch[0], ch[1]]) as f32;
                 out.push(v * slope + inter);
             }
@@ -250,8 +250,8 @@ fn decode_nifti_voxels(
             if payload.len() < count * 4 {
                 return Err(MedError::Format("truncated int32 NIfTI payload".into()));
             }
-            for ch in payload[..count * 4].chunks_exact(4) {
-                let v = i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) as f32;
+            for ch in payload[..count * 4].as_chunks::<4>().0 {
+                let v = i32::from_le_bytes(*ch) as f32;
                 out.push(v * slope + inter);
             }
         }
@@ -259,8 +259,8 @@ fn decode_nifti_voxels(
             if payload.len() < count * 4 {
                 return Err(MedError::Format("truncated float32 NIfTI payload".into()));
             }
-            for ch in payload[..count * 4].chunks_exact(4) {
-                let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            for ch in payload[..count * 4].as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(*ch);
                 out.push(v * slope + inter);
             }
         }
@@ -268,9 +268,8 @@ fn decode_nifti_voxels(
             if payload.len() < count * 8 {
                 return Err(MedError::Format("truncated float64 NIfTI payload".into()));
             }
-            for ch in payload[..count * 8].chunks_exact(8) {
-                let v = f64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]])
-                    as f32;
+            for ch in payload[..count * 8].as_chunks::<8>().0 {
+                let v = f64::from_le_bytes(*ch) as f32;
                 out.push(v * slope + inter);
             }
         }

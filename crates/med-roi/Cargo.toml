@@ -10,7 +10,6 @@ workspace = true
 [dependencies]
 med-core = { workspace = true }
 glam = { workspace = true }
-i_overlay = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 

@@ -32,7 +32,7 @@ pub struct ViewState {
     pub camera_yaw: f32,
     pub camera_pitch: f32,
     pub camera_distance: f32,
-    pub show_voxel_fill: bool,
+    pub show_fill: bool,
     pub show_contours: bool,
     pub show_crosshair: bool,
     #[serde(default)]
@@ -47,6 +47,8 @@ pub struct ViewState {
     pub oblique_offset_mm: f64,
     #[serde(default)]
     pub show_sdf_debug: bool,
+    #[serde(default)]
+    pub margin_preview_mm: f32,
 }
 
 impl ViewState {
@@ -57,7 +59,7 @@ impl ViewState {
             camera_yaw: 0.45,
             camera_pitch: 0.28,
             camera_distance: 320.0,
-            show_voxel_fill: false,
+            show_fill: false,
             show_contours: true,
             show_crosshair: true,
             oblique_enabled: false,
@@ -66,6 +68,7 @@ impl ViewState {
             oblique_spin_z_deg: 0.0,
             oblique_offset_mm: 0.0,
             show_sdf_debug: false,
+            margin_preview_mm: 0.0,
         }
     }
 

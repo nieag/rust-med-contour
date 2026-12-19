@@ -3,12 +3,13 @@ use serde::{Deserialize, Serialize};
 use med_core::{MedError, Result, VolumeGeometry};
 
 use crate::contour::ContourSet;
+use crate::convert::SparseSdfGrid;
 use crate::mesh::TriangleMesh;
 use crate::structure::RoiStructure;
-use crate::types::{BooleanOp, RepresentationKind, RoiId, RoiMetadata};
+use crate::types::{BooleanOp, RoiId, RoiKind, RoiMetadata};
 use crate::voxel::VoxelMask;
 
-/// Collection of named ROIs sharing a common `VolumeGeometry`.
+/// Collection of named ROIs centered on canonical sparse SDF storage.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RoiSet {
     pub rois: Vec<RoiStructure>,
@@ -36,7 +37,7 @@ impl RoiSet {
         self.next_id
     }
 
-    /// Strips transient editing caches from every ROI in this set (used for undo snapshots).
+    /// Strips transient 3D mesh caches from every ROI in this set (used for undo snapshots).
     pub fn strip_transient_caches(&mut self) {
         for roi in &mut self.rois {
             roi.strip_transient_caches();
@@ -49,35 +50,46 @@ impl RoiSet {
         id
     }
 
-    pub fn create_empty(
+    pub fn create_empty(&mut self, metadata: RoiMetadata, kind: RoiKind) -> RoiId {
+        let id = self.alloc_id();
+        self.rois.push(RoiStructure::new_empty(id, metadata, kind));
+        id
+    }
+
+    pub fn add_sdf(&mut self, metadata: RoiMetadata, grid: SparseSdfGrid) -> RoiId {
+        let id = self.alloc_id();
+        self.rois.push(RoiStructure::from_sdf(id, metadata, grid));
+        id
+    }
+
+    pub fn add_mesh_native(&mut self, metadata: RoiMetadata, mesh: TriangleMesh) -> RoiId {
+        let id = self.alloc_id();
+        self.rois
+            .push(RoiStructure::from_mesh_native(id, metadata, mesh));
+        id
+    }
+
+    pub fn add_from_voxel_mask(
         &mut self,
         metadata: RoiMetadata,
-        backend: RepresentationKind,
-        geom: &VolumeGeometry,
+        mask: &VoxelMask,
     ) -> Result<RoiId> {
         let id = self.alloc_id();
-        let roi = RoiStructure::new_empty(id, metadata, backend, geom)?;
-        self.rois.push(roi);
+        self.rois
+            .push(RoiStructure::from_voxel_mask(id, metadata, mask)?);
         Ok(id)
     }
 
-    pub fn add_voxel(&mut self, metadata: RoiMetadata, mask: VoxelMask) -> RoiId {
-        let id = self.alloc_id();
-        self.rois.push(RoiStructure::from_voxel(id, metadata, mask));
-        id
-    }
-
-    pub fn add_contour(&mut self, metadata: RoiMetadata, contours: ContourSet) -> RoiId {
+    pub fn add_from_contours(
+        &mut self,
+        metadata: RoiMetadata,
+        contours: &ContourSet,
+        geom: &VolumeGeometry,
+    ) -> Result<RoiId> {
         let id = self.alloc_id();
         self.rois
-            .push(RoiStructure::from_contour(id, metadata, contours));
-        id
-    }
-
-    pub fn add_mesh(&mut self, metadata: RoiMetadata, mesh: TriangleMesh) -> RoiId {
-        let id = self.alloc_id();
-        self.rois.push(RoiStructure::from_mesh(id, metadata, mesh));
-        id
+            .push(RoiStructure::from_contours(id, metadata, contours, geom)?);
+        Ok(id)
     }
 
     pub fn get(&self, id: RoiId) -> Option<&RoiStructure> {
@@ -102,43 +114,18 @@ impl RoiSet {
         Ok(())
     }
 
-    /// Applies `target = target <op> other` in voxel space when both ROIs are voxel-authoritative,
-    /// or via continuous sparse-brick SDF in mesh space otherwise.
-    pub fn boolean_op(
-        &mut self,
-        geom: &VolumeGeometry,
-        target_id: RoiId,
-        other_id: RoiId,
-        op: BooleanOp,
-    ) -> Result<()> {
+    /// Applies `target = target <op> other` directly in continuous sparse-brick SDF space.
+    pub fn boolean_op(&mut self, target_id: RoiId, other_id: RoiId, op: BooleanOp) -> Result<()> {
         if target_id == other_id {
             return Err(MedError::InvalidRoi(
                 "boolean target and other ROI must be distinct".to_string(),
             ));
         }
-        let both_voxel = self
-            .get(target_id)
-            .is_some_and(|r| r.authoritative == RepresentationKind::Voxel)
-            && self
-                .get(other_id)
-                .is_some_and(|r| r.authoritative == RepresentationKind::Voxel);
-        if both_voxel {
-            let other_mask = {
-                let other = self.get_mut_or_err(other_id)?;
-                other.ensure_voxel(geom)?.clone()
-            };
-            let target = self.get_mut_or_err(target_id)?;
-            return target.mutate_voxel(geom, |mask| {
-                let next = mask.boolean_op(&other_mask, op)?;
-                *mask = next;
-                Ok(())
-            });
-        }
-        let other_mesh = {
-            let other = self.get_mut_or_err(other_id)?;
-            other.ensure_mesh(geom)?.clone()
-        };
+        let other = self
+            .get(other_id)
+            .ok_or_else(|| MedError::InvalidRoi(format!("ROI {:?} not found", other_id)))?
+            .clone();
         let target = self.get_mut_or_err(target_id)?;
-        target.apply_boolean_with_mesh(geom, &other_mesh, op)
+        target.apply_boolean_with(&other, op)
     }
 }

@@ -6,20 +6,22 @@ interface ToolPaletteProps {
   setTool: (t: ToolMode) => void;
   brushRadius: number;
   setBrushRadius: (r: number) => void;
+  sliceLock: boolean;
+  setSliceLock: (v: boolean) => void;
   viewState: ViewState | null;
   selectedRoi: RoiSummary | null;
   otherRois: RoiSummary[];
   onCommand: (cmd: EditCommand) => void;
 }
 
-const TOOLS: { id: ToolMode; label: string; backendHint: string }[] = [
-  { id: "crosshair", label: "Crosshair", backendHint: "NAV" },
-  { id: "brush", label: "Contour Brush", backendHint: "CONTOUR" },
-  { id: "eraser", label: "Contour Eraser", backendHint: "CONTOUR" },
-  { id: "spline", label: "Smooth Spline", backendHint: "SPLINE" },
-  { id: "deform", label: "Nudge 3D", backendHint: "SDF 3D" },
-  { id: "sculpt_push", label: "Sculpt +Push", backendHint: "SDF 3D" },
-  { id: "sculpt_pull", label: "Sculpt -Pull", backendHint: "SDF 3D" },
+const TOOLS: { id: ToolMode; label: string; hint: string }[] = [
+  { id: "crosshair", label: "Crosshair", hint: "NAV" },
+  { id: "brush", label: "SDF Brush", hint: "SDF 2D/OBL" },
+  { id: "eraser", label: "SDF Eraser", hint: "SDF 2D/OBL" },
+  { id: "spline", label: "Smooth Spline", hint: "SDF SPLINE" },
+  { id: "deform", label: "Nudge 3D", hint: "SDF 3D" },
+  { id: "sculpt_push", label: "Sculpt +Push", hint: "SDF 3D" },
+  { id: "sculpt_pull", label: "Sculpt -Pull", hint: "SDF 3D" },
 ];
 
 const SDF_DEBUG_LEGEND: { color: string; label: string }[] = [
@@ -35,6 +37,8 @@ export function ToolPalette({
   setTool,
   brushRadius,
   setBrushRadius,
+  sliceLock,
+  setSliceLock,
   viewState,
   selectedRoi,
   otherRois,
@@ -64,6 +68,8 @@ export function ToolPalette({
     });
   };
 
+  const marginPreviewMm = viewState?.margin_preview_mm ?? 0;
+
   return (
     <aside className={styles.sidebar}>
       <div>
@@ -74,12 +80,12 @@ export function ToolPalette({
               key={t.id}
               className={`btn ${tool === t.id ? "btn-active" : ""}`}
               onClick={() => setTool(t.id)}
-              title={`Backend: ${t.backendHint}`}
+              title={`Mode: ${t.hint}`}
               style={{ textAlign: "left", justifyContent: "flex-start" }}
             >
               <div>
                 <div>{t.label}</div>
-                <div style={{ fontSize: 9, color: "var(--muted)" }}>{t.backendHint}</div>
+                <div style={{ fontSize: 9, color: "var(--muted)" }}>{t.hint}</div>
               </div>
             </button>
           ))}
@@ -98,6 +104,53 @@ export function ToolPalette({
           style={{ width: "100%" }}
         />
       </div>
+
+      <div>
+        <h3 className="section-title">Brush Depth Mode</h3>
+        <div className="btn-grid">
+          <button
+            className={`btn ${!sliceLock ? "btn-active" : ""}`}
+            onClick={() => setSliceLock(false)}
+          >
+            3D Z-Falloff
+          </button>
+          <button
+            className={`btn ${sliceLock ? "btn-active" : ""}`}
+            onClick={() => setSliceLock(true)}
+          >
+            Slice-Lock
+          </button>
+        </div>
+      </div>
+
+      {viewState && (
+        <div>
+          <h3 className="section-title">
+            Live Margin Preview: {marginPreviewMm >= 0 ? "+" : ""}
+            {marginPreviewMm.toFixed(1)} mm
+          </h3>
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <input
+              type="range"
+              min={-4}
+              max={4}
+              step={0.5}
+              value={marginPreviewMm}
+              onChange={(e) =>
+                onCommand({ type: "set_margin_preview", margin_mm: Number(e.target.value) })
+              }
+              style={{ flex: 1 }}
+            />
+            <button
+              className="btn"
+              disabled={Math.abs(marginPreviewMm) < 0.05}
+              onClick={() => onCommand({ type: "set_margin_preview", margin_mm: 0 })}
+            >
+              Reset
+            </button>
+          </div>
+        </div>
+      )}
 
       {viewState && (
         <div>
@@ -214,37 +267,8 @@ export function ToolPalette({
       {selectedRoi && (
         <>
           <div>
-            <h3 className="section-title">Editing Backend ({selectedRoi.name})</h3>
-            <div className="btn-row">
-              {(["contour", "mesh"] as const).map((b) => (
-                <button
-                  key={b}
-                  className={`btn ${selectedRoi.authoritative === b ? "btn-active" : ""}`}
-                  onClick={() =>
-                    onCommand({
-                      type: "convert_roi_backend",
-                      roi_id: selectedRoi.id,
-                      target: b,
-                    })
-                  }
-                >
-                  {b.toUpperCase()}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div>
-            <h3 className="section-title">Contour &amp; Mesh Ops</h3>
+            <h3 className="section-title">SDF Operations ({selectedRoi.name})</h3>
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <button
-                className="btn"
-                onClick={() =>
-                  onCommand({ type: "interpolate_contours", roi_id: selectedRoi.id })
-                }
-              >
-                Interpolate Contour Slices
-              </button>
               <div className="btn-grid">
                 <button
                   className="btn"
@@ -263,33 +287,18 @@ export function ToolPalette({
                   Margin -3mm
                 </button>
               </div>
-              <div className="btn-grid">
-                <button
-                  className="btn"
-                  onClick={() =>
-                    onCommand({
-                      type: "curvature_smooth_roi",
-                      roi_id: selectedRoi.id,
-                      iterations: 3,
-                    })
-                  }
-                >
-                  Curv Smooth (3x)
-                </button>
-                <button
-                  className="btn"
-                  onClick={() =>
-                    onCommand({
-                      type: "smooth_mesh",
-                      roi_id: selectedRoi.id,
-                      iterations: 3,
-                      lambda: 0.5,
-                    })
-                  }
-                >
-                  Taubin Smooth
-                </button>
-              </div>
+              <button
+                className="btn"
+                onClick={() =>
+                  onCommand({
+                    type: "curvature_smooth_roi",
+                    roi_id: selectedRoi.id,
+                    iterations: 3,
+                  })
+                }
+              >
+                Curvature Smooth (3x)
+              </button>
             </div>
           </div>
 
@@ -319,7 +328,7 @@ export function ToolPalette({
           )}
 
           <div>
-            <h3 className="section-title">Model Prediction (Voxel)</h3>
+            <h3 className="section-title">HU Threshold (CT -&gt; SDF)</h3>
             <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
               <button
                 className="btn"
@@ -333,10 +342,10 @@ export function ToolPalette({
                   })
                 }
               >
-                Run Bone Seg Model (Voxel)
+                Run Bone Threshold
               </button>
               <div style={{ fontSize: 10, color: "var(--muted)" }}>
-                Voxel predictions render as contours + 3D mesh
+                Thresholds HU directly into narrow-band SDF bricks
               </div>
             </div>
           </div>
@@ -352,8 +361,8 @@ export function ToolPalette({
                     onClick={() =>
                       onCommand({
                         type: "boolean_roi",
-                        target_roi: selectedRoi.id,
-                        other_roi: o.id,
+                        target_id: selectedRoi.id,
+                        other_id: o.id,
                         op: "subtract",
                       })
                     }

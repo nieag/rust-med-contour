@@ -29,7 +29,7 @@ pub fn compose_grid_rgba(
     let total_w = cols as u32 * pw + (cols as u32 + 1) * gap;
     let total_h = rows as u32 * ph + (rows as u32 + 1) * gap;
     let mut out = vec![0u8; (total_w * total_h * 4) as usize];
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[11, 15, 20, 255]);
     }
 

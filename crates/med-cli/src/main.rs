@@ -1,5 +1,3 @@
-mod vault_cmd;
-
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -11,8 +9,6 @@ use med_io::{PhantomKind, read_nifti_file};
 use med_mcp::run_stdio_server;
 use med_render::{ViewportRenderer, ViewportTarget};
 use med_roi::RoiSet;
-
-use crate::vault_cmd::{VaultCommands, run_vault_command};
 
 #[derive(Debug, Parser)]
 #[command(name = "medcontour", about = "Native Rust medical contouring & QA CLI")]
@@ -100,11 +96,6 @@ enum Commands {
     },
     /// Start the stdio JSON-RPC 2.0 MCP server.
     Mcp,
-    /// Manage versioned provenance vaults, lockdowns, sync, and rasterized exports.
-    Vault {
-        #[command(subcommand)]
-        action: VaultCommands,
-    },
 }
 
 fn main() -> ExitCode {
@@ -207,6 +198,5 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             run_stdio_server()?;
             Ok(true)
         }
-        Commands::Vault { action } => run_vault_command(action),
     }
 }

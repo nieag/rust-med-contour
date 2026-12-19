@@ -3,9 +3,6 @@ import type { EditCommand, PhantomKind, SessionSummary } from "@medcontour/proto
 import styles from "./Chrome.module.css";
 
 interface TopBarProps {
-  hubUrl: string;
-  vaultConnected: boolean;
-  activeCaseLabel: string | null;
   session: SessionSummary | null;
   onCommand: (cmd: EditCommand) => void;
   onLoadNifti: (bytes: Uint8Array) => void;
@@ -16,9 +13,6 @@ interface TopBarProps {
 }
 
 export function TopBar({
-  hubUrl,
-  vaultConnected,
-  activeCaseLabel,
   session,
   onCommand,
   onLoadNifti,
@@ -42,17 +36,6 @@ export function TopBar({
   return (
     <header className={styles.topbar}>
       <span className="brand">rust-med-contour</span>
-
-      <a className="btn" href={hubUrl} target="_blank" rel="noopener noreferrer">
-        Vault Hub ↗
-      </a>
-
-      <span className="cache-pill">
-        Vault: {vaultConnected ? "Connected" : "Offline"}
-        {activeCaseLabel ? ` · ${activeCaseLabel}` : ""}
-      </span>
-
-      <div className="sep" />
 
       <select
         aria-label="Phantom preset"
@@ -98,24 +81,24 @@ export function TopBar({
       {vs && (
         <div className={styles.topbarGroup}>
           <button
-            className={`btn ${vs.show_voxel_fill ? "btn-active" : ""}`}
+            className={`btn ${vs.show_fill ? "btn-active" : ""}`}
             onClick={() =>
               onCommand({
                 type: "set_display_flags",
-                show_voxel_fill: !vs.show_voxel_fill,
+                show_fill: !vs.show_fill,
                 show_contours: vs.show_contours,
                 show_crosshair: vs.show_crosshair,
               })
             }
           >
-            Fill
+            SDF Fill
           </button>
           <button
             className={`btn ${vs.show_contours ? "btn-active" : ""}`}
             onClick={() =>
               onCommand({
                 type: "set_display_flags",
-                show_voxel_fill: vs.show_voxel_fill,
+                show_fill: vs.show_fill,
                 show_contours: !vs.show_contours,
                 show_crosshair: vs.show_crosshair,
               })
@@ -128,7 +111,7 @@ export function TopBar({
             onClick={() =>
               onCommand({
                 type: "set_display_flags",
-                show_voxel_fill: vs.show_voxel_fill,
+                show_fill: vs.show_fill,
                 show_contours: vs.show_contours,
                 show_crosshair: !vs.show_crosshair,
               })

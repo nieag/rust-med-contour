@@ -42,11 +42,15 @@ jobs:
       - name: Check Rust formatting (workspace)
         run: cargo fmt --all -- --check
 
-      - name: Check Rust formatting (desktop)
-        run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
+      - name: Check Rust formatting (desktop & egui)
+        run: |
+          cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
+          cargo fmt --manifest-path apps/egui/Cargo.toml -- --check
 
-      - name: Run Clippy (workspace)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run Clippy (workspace & egui)
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path apps/egui/Cargo.toml --all-targets -- -D warnings
 
   rust-test-and-qa:
     name: Test & QA (${{ matrix.os }})
@@ -78,9 +82,6 @@ jobs:
       - name: Run headless GPU Visual QA suite
         run: cargo run --locked -p med-cli -- qa --out artifacts/qa
 
-      - name: Run Vault Provenance & Sync QA suite
-        run: cargo run --locked -p med-cli -- vault qa --out artifacts/vault_qa
-
       - name: Run Performance Budgets & Cache Invariants suite (release)
         run: cargo run --release --locked -p med-cli -- perf --out artifacts/perf
 
@@ -91,7 +92,6 @@ jobs:
           name: qa-artifacts-${{ matrix.os }}
           path: |
             artifacts/qa
-            artifacts/vault_qa
             artifacts/perf
           retention-days: 14
 
@@ -137,7 +137,7 @@ jobs:
       - name: Typecheck JS/TS workspace
         run: npm run typecheck
 
-      - name: Build Hub and Editor web apps
+      - name: Build standalone Editor web app
         run: npm run build
 
       - name: Upload editor dist for desktop check
@@ -193,21 +193,3 @@ jobs:
 
       - name: Clippy Tauri desktop backend
         run: cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-
-  docker-check:
-    name: Docker Build Check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build med-vault-server container image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: deploy/Dockerfile
-          push: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
